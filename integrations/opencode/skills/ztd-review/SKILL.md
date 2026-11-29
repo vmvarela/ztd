@@ -7,6 +7,9 @@ description: Run the weekly or monthly review, adjust routines, explore interest
 
 Paths relative to the store root; the task store is the SQLite database, resolved as `--db` > `ZTD_DB` > `~/.ztd/ztd.db` — never derive it from the current directory. The Markdown files under `~/.ztd` are a read-only legacy backup, not the task store. Get the local date and the
 requested period. Limit journal, calendar and reviews to the requested period.
+Read prior structured reviews with `ztd review show --full --kind K --period
+P`; preserve their recorded outcomes and coverage instead of asking the user to
+repeat them.
 
 ## Weekly review (default)
 

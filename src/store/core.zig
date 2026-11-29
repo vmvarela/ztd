@@ -1596,6 +1596,18 @@ pub fn activeGoal(s: *Store, a: std.mem.Allocator, b: domain.Binding) !?domain.G
     return try scanGoal(a, stmt);
 }
 
+fn activeSubgoals(s: *Store, a: std.mem.Allocator, profile: []const u8) ![]const domain.Goal {
+    var stmt = try s.db.prepare(
+        "SELECT " ++ goal_columns ++ " FROM goals WHERE profile_id = ? AND kind = 'subgoal' AND status = 'active' " ++
+            "ORDER BY start_on ASC, id ASC",
+    );
+    defer stmt.finalize();
+    try stmt.bindText(1, profile);
+    var goals: std.ArrayList(domain.Goal) = .empty;
+    while (try stmt.step()) try goals.append(a, try scanGoal(a, stmt));
+    return goals.items;
+}
+
 fn primaryGoal(s: *Store, a: std.mem.Allocator, profile: []const u8) !?domain.Goal {
     var stmt = try s.db.prepare(
         "SELECT " ++ goal_columns ++ " FROM goals WHERE profile_id = ? AND kind = 'primary' AND status = 'active' " ++
@@ -1780,7 +1792,7 @@ fn loadPlan(s: *Store, a: std.mem.Allocator, profile: []const u8, kind: []const 
     return plan;
 }
 
-pub fn prepare(s: *Store, a: std.mem.Allocator, b: domain.Binding, date_in: []const u8, now: Timestamp) !domain.PlanBrief {
+pub fn prepare(s: *Store, a: std.mem.Allocator, b: domain.Binding, date_in: []const u8, now: Timestamp, full: bool) !domain.PlanBrief {
     try validateBinding(b);
     var date = date_in;
     if (date.len == 0) {
@@ -1802,6 +1814,29 @@ pub fn prepare(s: *Store, a: std.mem.Allocator, b: domain.Binding, date_in: []co
         .waiting = &.{},
     };
     brief.goal = try activeGoal(s, a, b);
+    if (full) {
+        brief.subgoals = try activeSubgoals(s, a, b.profile);
+        var week_buf: [8]u8 = undefined;
+        const week = timeutil.fmtIsoWeek(try timeutil.parseDate(date), &week_buf);
+        if (try loadPlan(s, a, b.profile, "weekly", week)) |p| {
+            var visible = std.ArrayList(domain.PlanItem).empty;
+            var rocks = std.ArrayList(domain.WorkItem).empty;
+            for (p.items) |it| {
+                if (!try entityVisible(s, b, "work_item", it.work_item_id)) continue;
+                try visible.append(a, it);
+                if (!std.mem.eql(u8, it.role, "big_rock")) continue;
+                const item = getWorkItem(s, a, b, it.work_item_id) catch |e| {
+                    if (errors.getFamily() == .not_found) continue;
+                    return e;
+                };
+                try rocks.append(a, item);
+            }
+            var scoped = p;
+            scoped.items = visible.items;
+            brief.weekly_plan = scoped;
+            brief.weekly_items = rocks.items;
+        }
+    }
     const sources = try listSources(s, a, b);
     if (sources.len > 0) brief.sources = sources;
     if (try loadPlan(s, a, b.profile, "daily", date)) |p| {
@@ -1882,7 +1917,7 @@ fn countInScopes(s: *Store, a: std.mem.Allocator, b: domain.Binding, table: []co
 /// as `prepare` (MITs first, then next), but at most three, titles clipped, no
 /// bodies, and trimmed again if the bytes exceed the cap.
 pub fn preparePacket(s: *Store, a: std.mem.Allocator, b: domain.Binding, date_in: []const u8, now: Timestamp) ![]const u8 {
-    const brief = try prepare(s, a, b, date_in, now);
+    const brief = try prepare(s, a, b, date_in, now, false);
     const Candidate = struct { item: domain.WorkItem, role: []const u8 };
     var all: std.ArrayList(Candidate) = .empty;
     for (brief.mits) |it| try all.append(a, .{ .item = it, .role = "mit" });
@@ -5629,6 +5664,8 @@ pub const ReviewMetrics = struct {
     kind: []const u8,
     period: []const u8,
     metrics_json: []const u8,
+    outcomes: []const u8,
+    coverage: []const u8,
 };
 
 pub fn reviewShow(s: *Store, a: std.mem.Allocator, b: domain.Binding, kind: []const u8, period: []const u8) !ReviewMetrics {
@@ -5638,7 +5675,7 @@ pub fn reviewShow(s: *Store, a: std.mem.Allocator, b: domain.Binding, kind: []co
     if (!kind_ok) return errors.invalid("unknown review kind \"{s}\"", .{kind});
     if (period.len == 0) return errors.invalid("period is required", .{});
     var q = try s.db.prepare(
-        "SELECT id, metrics_json FROM reviews WHERE profile_id = ? AND kind = ? AND period = ?",
+        "SELECT id, metrics_json, outcomes, coverage FROM reviews WHERE profile_id = ? AND kind = ? AND period = ?",
     );
     defer q.finalize();
     try q.bindText(1, b.profile);
@@ -5650,6 +5687,8 @@ pub fn reviewShow(s: *Store, a: std.mem.Allocator, b: domain.Binding, kind: []co
         .kind = kind,
         .period = period,
         .metrics_json = try dup(a, q.text(1)),
+        .outcomes = try dup(a, q.text(2)),
+        .coverage = try dup(a, q.text(3)),
     };
 }
 

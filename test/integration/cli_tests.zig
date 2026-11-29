@@ -43,6 +43,37 @@ pub fn testBooleanFlagValue(ctx: *Ctx) anyerror!void {
         return ctx.fatal("prepare --packet did not return the packet: {s}", .{try compact(ctx, on)});
 }
 
+pub fn testPrepareFullAndReviewFull(ctx: *Ctx) anyerror!void {
+    const db = try ctx.tempDb();
+    _ = try ctx.wantOK(try ctx.run(db, &.{ "init", "--actor", "ztd-test", "--scope", "id=personal,kind=personal" }), "init");
+    _ = try ctx.wantOK(try ctx.run(db, &.{ "goal", "set", "--key", "goal-1", "--statement", "Finish the project" }), "goal set");
+    _ = try ctx.wantOK(try ctx.run(db, &.{ "goal", "set", "--key", "subgoal-1", "--kind", "subgoal", "--statement", "Complete the first milestone" }), "goal set");
+    const rock = try makeItem(ctx, db, "personal", "weekly rock");
+    const mit = try makeItem(ctx, db, "personal", "daily MIT");
+    const rock_ref = try std.fmt.allocPrint(ctx.arena, "{s}:big_rock", .{rock});
+    const mit_ref = try std.fmt.allocPrint(ctx.arena, "{s}:mit", .{mit});
+    _ = try ctx.wantOK(try ctx.run(db, &.{ "plan", "commit", "--key", "week-1", "--kind", "weekly", "--period", "2026-W53", "--item", rock_ref }), "plan commit");
+    _ = try ctx.wantOK(try ctx.run(db, &.{ "plan", "commit", "--key", "day-1", "--kind", "daily", "--period", "2027-01-01", "--item", mit_ref }), "plan commit");
+
+    const brief = try ctx.wantOK(try ctx.run(db, &.{ "prepare", "--full", "--date", "2027-01-01" }), "prepare");
+    const weekly = harness.jarr(brief, "weekly_items") orelse return ctx.fatal("full prepare omitted weekly Big Rocks: {s}", .{try compact(ctx, brief)});
+    if (weekly.len != 1 or !std.mem.eql(u8, harness.jstr(weekly[0], "title") orelse "", "weekly rock"))
+        return ctx.fatal("weekly plan is wrong: {s}", .{try compact(ctx, brief)});
+    const subgoals = harness.jarr(brief, "subgoals") orelse return ctx.fatal("full prepare omitted subgoals: {s}", .{try compact(ctx, brief)});
+    if (subgoals.len != 1 or !std.mem.eql(u8, harness.jstr(subgoals[0], "statement") orelse "", "Complete the first milestone"))
+        return ctx.fatal("active subgoal is wrong: {s}", .{try compact(ctx, brief)});
+    if (!harness.containsString(brief, "daily MIT")) return ctx.fatal("full prepare omitted today's MIT: {s}", .{try compact(ctx, brief)});
+
+    _ = try ctx.wantOK(try ctx.run(db, &.{ "review", "weekly", "--key", "review-1", "--period", "2026-W53", "--outcomes", "milestone started", "--coverage", "calendar checked", "--derive" }), "review");
+    const review = try ctx.wantOK(try ctx.run(db, &.{ "review", "show", "--full", "--kind", "weekly", "--period", "2026-W53" }), "review show");
+    if (!std.mem.eql(u8, harness.jstr(review, "outcomes") orelse "", "milestone started") or
+        !std.mem.eql(u8, harness.jstr(review, "coverage") orelse "", "calendar checked"))
+        return ctx.fatal("review show --full omitted the saved narrative: {s}", .{try compact(ctx, review)});
+    const compact_review = try ctx.wantOK(try ctx.run(db, &.{ "review", "show", "--kind", "weekly", "--period", "2026-W53" }), "review show");
+    if (harness.jget(compact_review, "outcomes") != null)
+        return ctx.fatal("default review show changed shape: {s}", .{try compact(ctx, compact_review)});
+}
+
 /// A replayed `process` must return the same work item, fields included.
 pub fn testProcessReplayKeepsFields(ctx: *Ctx) anyerror!void {
     const db = try ctx.tempDb();
@@ -127,6 +158,9 @@ pub fn testScopedPlanAndTrace(ctx: *Ctx) anyerror!void {
     const first = try ctx.wantOK(try ctx.run(db, &args), "plan commit");
     const replay = try ctx.wantOK(try ctx.run(db, &args), "plan commit");
     if (harness.jint(first, "revision") != 1 or harness.jint(replay, "revision") != 1) return ctx.fatal("create/replay revision mismatch", .{});
+    const local_rock = try std.fmt.allocPrint(ctx.arena, "{s}:big_rock", .{local});
+    const other_rock = try std.fmt.allocPrint(ctx.arena, "{s}:big_rock", .{other});
+    _ = try ctx.wantOK(try ctx.run(db, &.{ "plan", "commit", "--key", "week-1", "--kind", "weekly", "--period", "2026-W48", "--item", local_rock, "--item", other_rock }), "plan commit");
     const plan_id = harness.jstr(first, "id") orelse return ctx.fatal("plan has no id", .{});
     const full_trace = try ctx.wantOK(try ctx.run(db, &.{ "trace", plan_id }), "trace");
     const scoped_trace = try ctx.wantOK(try traceInScope(ctx, db, "personal", plan_id), "trace");
@@ -134,6 +168,9 @@ pub fn testScopedPlanAndTrace(ctx: *Ctx) anyerror!void {
         return ctx.fatal("trace did not filter plan endpoints", .{});
     const brief = try ctx.wantOK(try ctx.run(db, &.{ "prepare", "--scope", "personal", "--date", "2026-11-28" }), "prepare");
     if (!harness.containsString(brief, local) or harness.containsString(brief, other)) return ctx.fatal("prepare leaked a plan item", .{});
+    const full_brief = try ctx.wantOK(try ctx.run(db, &.{ "prepare", "--full", "--scope", "personal", "--date", "2026-11-28" }), "prepare");
+    if (!harness.containsString(full_brief, local) or harness.containsString(full_brief, other))
+        return ctx.fatal("full prepare leaked a weekly item across scopes", .{});
     const packet = try ctx.wantOK(try ctx.run(db, &.{ "prepare", "--packet", "--scope", "personal", "--date", "2026-11-28" }), "prepare");
     if (!harness.containsString(packet, local) or harness.containsString(packet, other)) return ctx.fatal("packet leaked a plan item", .{});
     try ctx.wantErr(try ctx.run(db, &.{ "plan", "commit", "--key", "plan-2", "--period", "2026-11-28", "--item", local_mit }), 1, "plan", "stale_revision");

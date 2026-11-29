@@ -24,26 +24,20 @@ A **context** is the GTD tag that says where or how you do something —
 `familia`, `propiedades`, `salud`, `@calls`. Contexts do not separate data.
 
 There is one planning view over every declared scope. `init` declares the
-scopes and creates that view; you do not choose a profile. On a terminal it
-asks for the actor and the scopes; in a script it takes flags:
+scopes and creates that view; you do not choose a profile. It needs at least
+one scope declaration; it uses `$USER` as the actor by default, or
+accepts an explicit `--actor`. It does not prompt interactively:
 
 ```sh
-# Interactive: actor id, one scope per line, then a confirmation.
-./ztd --db "$DB" init
-
-# Non-interactive: at least one --scope, or it fails.
 ./ztd --db "$DB" init --actor victor \
-  --scope id=personal,kind=personal \
-  --scope id=opensource,kind=opensource \
-  --scope id=salud,kind=personal,name=Salud \
-  --scope id=client:prisamedia,kind=client
+  --scope id=personal,kind=personal
 ```
 
 Ids may contain `:` but never `,`, `|` or `=`; fields are comma-separated.
 `init` never drops anything an existing database already holds: an identical
 declaration changes nothing, a new scope extends the planning view, one
-conflicting entry rolls the whole batch back, and with no terminal and no
-flags it fails with `invalid_input` instead of inventing defaults.
+conflicting entry rolls the whole batch back. Add other scopes only when
+needed; one personal scope is enough to try the core habits.
 
 Add a scope later with `scope add` and re-run `init` with the full declaration
 to extend the planning view:
@@ -186,8 +180,14 @@ the same close is idempotent, closing with the other status is
 committed daily plan for the date with its MITs and latest checkpoints, plus
 candidate next and waiting items. When sources are registered it also surfaces
 their coverage: an unverified or partially read source is shown as such, never
-as an empty, fully reviewed one. It never selects MITs: the agent proposes them, the human decides, and
-`plan commit` records that decision. It does not reserve work or start a timer.
+as an empty, fully reviewed one. In a terminal, it summarizes the chosen MITs,
+their recorded next steps, the weekly Big Rocks and active subgoals. It never
+selects MITs: the agent proposes them, the human decides, and `plan commit`
+records that decision. It does not reserve work or start a timer.
+
+`prepare --json` keeps the compact response. Add `--full --json` when an agent
+needs the active subgoals and this date's weekly Big Rocks as well as today's
+plan. Big Rocks and MITs remain references to the same canonical work items.
 
 `plan` without a subcommand is the same read-only brief, kept for legacy
 callers. `--context NAME` filters the three item lists by context name;
@@ -242,6 +242,10 @@ Weekly:
   --outcomes "goal advanced; two commitments dropped" \
   --coverage "calendar checked through Friday"
 ```
+
+Read the saved narrative and coverage later with
+`ztd review show --kind weekly --period 2026-W47`. Add `--full` to include
+those fields alongside derived metrics; the default shape remains metrics-only.
 
 ## 6. Routines
 

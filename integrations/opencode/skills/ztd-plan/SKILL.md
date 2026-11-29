@@ -21,9 +21,10 @@ source.
    pending accesses without blocking the plan. Do not process or automatically
    import every capture or finding. For future/past dates do not simulate that
    day's coverage.
-2. Read the day plan if it exists and yesterday's plan with
-   `ztd prepare --date YYYY-MM-DD` (`data.plan`); the weekly plan has no read
-   command yet, so ask the user for last week's Big Rocks. Consult the
+2. Read the day and weekly plans plus active subgoals with
+   `ztd prepare --full --json --date YYYY-MM-DD`; use `data.plan` and
+   `data.weekly_items` as the saved commitments. If no weekly plan exists,
+   ask only for the capacity context that is missing. Consult the
    journal (`ztd doc list --kind journal`) only when it affects capacity or
    priorities. Preserve results and decisions already recorded. If
    yesterday's plan exists, list its MITs still in `next` as capacity input
@@ -46,8 +47,9 @@ source.
 ## Week
 
 1. Compute the Monday of the requested week (current by default).
-2. Read the previous review (`ztd doc list --kind review`; structured
-   `ztd review` records have no read command yet), the calendar
+2. Read the previous review with
+   `ztd review show --full --kind weekly --period YYYY-Www`; use its recorded
+   outcomes and coverage rather than asking for them again. Read the calendar
    (`ztd doc get --kind calendar --slug calendar`) and the goal
    (`ztd goal show`). Choose few Big Rocks: 4–6 as a guide.
 3. Commit the week plan with `ztd plan commit --kind weekly --period

@@ -3,5 +3,6 @@
 *.db-wal
 *.db-shm
 .slim/
+.slim/deepwork/
 /zig-out/
 /.zig-cache/

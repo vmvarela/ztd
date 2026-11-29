@@ -76,13 +76,13 @@ full job graph are documented in
 ## First run
 
 ```bash
-ztd --db ~/.ztd/ztd.db init
+ztd --db ~/.ztd/ztd.db init --actor "$USER" --scope id=personal,kind=personal
 ```
 
 `init` creates the database (default `ZTD_DB` or `~/.ztd/ztd.db`; pass
-`--db` to choose another file) and, on a terminal, asks for the actor and
-scopes and shows a summary before it writes. In scripts pass `--actor` and
-`--scope id=…,kind=…` explicitly.
+`--db` to choose another file). Pass at least one `--scope id=…,kind=…`;
+`--actor` is optional (defaults to `$USER`). This release does not prompt
+interactively.
 
 ## OpenCode integration
 

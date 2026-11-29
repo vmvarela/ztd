@@ -93,8 +93,7 @@ file you edited; `--dry-run` reports what would happen without writing.
 
 ```sh
 ./ztd --db ~/.ztd/ztd.db init --actor victor \
-  --scope id=personal,kind=personal \
-  --scope id=opensource,kind=opensource
+  --scope id=personal,kind=personal
 ./ztd --db ~/.ztd/ztd.db capture "call the plumber on Monday"
 ./ztd --db ~/.ztd/ztd.db inbox next
 ./ztd --db ~/.ztd/ztd.db process \
@@ -102,9 +101,23 @@ file you edited; `--dry-run` reports what would happen without writing.
 ./ztd --db ~/.ztd/ztd.db prepare
 ```
 
-On a terminal, drop the `--scope` flags: `init` asks for the actor and the
-scopes and shows a summary before it writes. Without a terminal and without
-flags it fails instead of inventing defaults.
+`init` needs at least one `--scope`; it uses `$USER` as the actor by default,
+or you can choose one with `--actor`. It does not prompt interactively. Start
+with one personal scope and add others only when useful.
+
+For a first habit, try one note from capture through action. Replace the
+example IDs below with the IDs printed by the preceding commands:
+
+```sh
+./ztd capture "renew the passport"
+./ztd inbox next
+./ztd process --outcome work_items --title "book the passport appointment" C-...
+./ztd plan commit --period YYYY-MM-DD --item T-...:mit
+./ztd prepare
+```
+
+You can stop after capture and process the note later. `prepare` shows the
+committed plan; it does not choose or commit priorities for you.
 
 Every command accepts `--json` and returns an envelope:
 
@@ -142,7 +155,7 @@ one of them and is rejected when it is outside that view.
 
 | Command | Purpose |
 | --- | --- |
-| `init` | Declare the database's scopes (interactive on a terminal, flags in scripts) |
+| `init` | Declare the database's scopes with one or more `--scope` flags (optional `--actor`) |
 | `install opencode\|templates` | Publish the embedded OpenCode skills and the method templates, without clobbering files you edited |
 | `scope add\|list` | Declare and list scopes |
 | `capture` | Store text in the inbox |
