@@ -1024,17 +1024,93 @@ fn cmdPrepare(c: *Cli, args: []const []const u8) !void {
         .{ .name = "scope", .value = true },
         .{ .name = "date", .value = true },
         .{ .name = "packet", .value = false },
+        .{ .name = "full", .value = false },
     };
     const parsed = try parseFlags(c.arena, args, &specs);
     if (parsed.positional.len != 0) return errors.invalid("usage: prepare [flags]", .{});
     var opened = try bound(c, oneScope(parsed.get("scope", "")));
     defer opened.st.close();
     if (parsed.has("packet")) {
+        if (parsed.has("full")) return errors.invalid("--packet and --full cannot be combined", .{});
         const packet = try core.preparePacket(&opened.st, c.arena, opened.b, parsed.get("date", ""), nowSeconds(c));
         return succeedData(c, "prepare", packet);
     }
-    const brief = try core.prepare(&opened.st, c.arena, opened.b, parsed.get("date", ""), nowSeconds(c));
+    const human = !c.json and (std.Io.File.stdout().isTty(c.io) catch false);
+    const brief = try core.prepare(&opened.st, c.arena, opened.b, parsed.get("date", ""), nowSeconds(c), parsed.has("full") or human);
+    if (human) return writePrepareText(c, brief);
     return writeJson(c, "prepare", brief);
+}
+
+fn writePrepareText(c: *Cli, brief: domain.PlanBrief) !void {
+    try c.out.print("Hoy — {s}\n", .{brief.date});
+    if (brief.goal) |goal| try c.out.print("Meta: {s}\n", .{goal.statement});
+    if (brief.subgoals) |goals| {
+        for (goals[0..@min(goals.len, 3)]) |goal| try c.out.print("Submeta: {s}\n", .{goal.statement});
+        if (goals.len > 3) try c.out.print("  +{d} submetas más\n", .{goals.len - 3});
+    }
+    if (brief.weekly_plan) |plan| {
+        try c.out.print("Esta semana ({s})\n", .{plan.period});
+        if (brief.weekly_items) |items| {
+            for (items[0..@min(items.len, 6)]) |item| try c.out.print("  • {s}\n", .{item.title});
+            if (items.len > 6) try c.out.print("  +{d} Big Rocks más\n", .{items.len - 6});
+        }
+    }
+    try c.out.writeAll("Prioridades de hoy\n");
+    if (brief.mits.len == 0) try c.out.writeAll("  Sin plan diario todavía.\n");
+    for (brief.mits) |item| {
+        if (std.mem.eql(u8, item.lifecycle, "waiting")) {
+            try c.out.print("  • Bloqueada: {s}\n", .{item.title});
+            continue;
+        }
+        if (std.mem.eql(u8, item.lifecycle, "archive")) {
+            const label = if (std.mem.eql(u8, item.closure_kind, "completed")) "Cerrada" else "Archivada";
+            try c.out.print("  • {s}: {s}\n", .{ label, item.title });
+            continue;
+        }
+        if (!std.mem.eql(u8, item.lifecycle, "next")) {
+            try c.out.print("  • No disponible ({s}): {s}\n", .{ item.lifecycle, item.title });
+            continue;
+        }
+        try c.out.print("  • {s}\n", .{item.title});
+        if (brief.checkpoints) |checkpoints| for (checkpoints) |checkpoint| {
+            if (std.mem.eql(u8, checkpoint.work_item_id, item.id) and checkpoint.next_action.len > 0) {
+                try c.out.print("    Siguiente paso: {s}\n", .{checkpoint.next_action});
+            }
+        };
+    }
+    var candidates: usize = 0;
+    var omitted_candidates: usize = 0;
+    for (brief.next) |item| {
+        var chosen = false;
+        for (brief.mits) |mit| if (std.mem.eql(u8, mit.id, item.id)) {
+            chosen = true;
+        };
+        if (chosen) continue;
+        if (candidates >= 3) {
+            omitted_candidates += 1;
+            continue;
+        }
+        if (candidates == 0) try c.out.writeAll("Otras candidatas (aún no elegidas)\n");
+        try c.out.print("  • {s}\n", .{item.title});
+        candidates += 1;
+    }
+    if (omitted_candidates > 0) try c.out.print("  +{d} candidatas más\n", .{omitted_candidates});
+    if (brief.waiting.len > 0) try c.out.print("Bloqueadas: {d}\n", .{brief.waiting.len});
+    if (brief.sources) |sources| {
+        var shown: usize = 0;
+        var omitted: usize = 0;
+        for (sources) |source| {
+            if (std.mem.eql(u8, source.coverage, "complete")) continue;
+            if (shown == 3) {
+                omitted += 1;
+                continue;
+            }
+            if (shown == 0) try c.out.writeAll("Fuentes pendientes\n");
+            try c.out.print("  • {s} ({s})\n", .{ source.name, source.coverage });
+            shown += 1;
+        }
+        if (omitted > 0) try c.out.print("  +{d} fuentes más\n", .{omitted});
+    }
 }
 
 // --------------------------------------------------------------------- plan
@@ -1047,18 +1123,22 @@ fn cmdPlan(c: *Cli, args: []const []const u8) !void {
             .{ .name = "context", .value = true },
             .{ .name = "date", .value = true },
             .{ .name = "client", .value = true },
+            .{ .name = "full", .value = false },
         };
         const parsed = try parseFlags(c.arena, args, &specs);
         if (parsed.positional.len != 0) return errors.invalid("usage: plan [flags]", .{});
         var opened = try bound(c, oneScope(parsed.get("scope", "")));
         defer opened.st.close();
-        var brief = try core.prepare(&opened.st, c.arena, opened.b, parsed.get("date", ""), nowSeconds(c));
+        const human = !c.json and (std.Io.File.stdout().isTty(c.io) catch false);
+        var brief = try core.prepare(&opened.st, c.arena, opened.b, parsed.get("date", ""), nowSeconds(c), parsed.has("full") or human);
         const context = parsed.get("context", "");
         if (context.len > 0) {
             brief.mits = try filterContext(c.arena, brief.mits, context);
             brief.next = try filterContext(c.arena, brief.next, context);
             brief.waiting = try filterContext(c.arena, brief.waiting, context);
+            if (brief.weekly_items) |items| brief.weekly_items = try filterContext(c.arena, items, context);
         }
+        if (human) return writePrepareText(c, brief);
         return writeJson(c, "plan", brief);
     }
 
@@ -1238,6 +1318,7 @@ fn reviewShowCmd(c: *Cli, args: []const []const u8) !void {
         .{ .name = "scope", .value = true },
         .{ .name = "kind", .value = true },
         .{ .name = "period", .value = true },
+        .{ .name = "full", .value = false },
     };
     const parsed = try parseFlags(c.arena, args, &specs);
     if (parsed.positional.len != 0) return errors.invalid("usage: review show --period P [--kind K] [--scope X]", .{});
@@ -1253,6 +1334,10 @@ fn reviewShowCmd(c: *Cli, args: []const []const u8) !void {
     try o.str("kind", m.kind);
     try o.str("period", m.period);
     try o.raw("metrics", m.metrics_json);
+    if (parsed.has("full")) {
+        try o.str("outcomes", m.outcomes);
+        try o.str("coverage", m.coverage);
+    }
     try o.end();
     return succeedData(c, "review show", aw.written());
 }

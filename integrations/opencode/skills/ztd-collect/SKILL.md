@@ -16,8 +16,9 @@ the write.
    as a quoted argument (never write the list by hand). The binary takes the
    local date, reserves IDs under lock and verifies the write before replying.
 3. Keep the details given; do not require context, client, priority or project
-   at this stage. For several independent ideas, pass each one as an argument to
-   `ztd`; `--stdin` reads one per line.
+   at this stage. Make one `ztd capture` call per independent idea:
+   positional arguments are joined into one note, and `--stdin` stores all
+   standard input as one note, preserving its line breaks.
 4. Confirm each ID and its returned state briefly. Classify and simplify later.
 
 Do not execute the task or turn it into a commitment just because it was

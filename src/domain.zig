@@ -348,6 +348,9 @@ pub const PlanBrief = struct {
     checkpoints: ?[]const Checkpoint = null,
     plan: ?Plan = null,
     needs_human: ?[]const []const u8 = null,
+    subgoals: ?[]const Goal = null,
+    weekly_plan: ?Plan = null,
+    weekly_items: ?[]const WorkItem = null,
 
     pub fn write(self: PlanBrief, o: *json.Obj) !void {
         try o.str("profile", self.profile);
@@ -388,6 +391,21 @@ pub const PlanBrief = struct {
             for (items) |item| try arr.str(item);
             try arr.end();
         }
+        if (self.subgoals) |items| {
+            var arr = try o.arr("subgoals");
+            for (items) |item| {
+                var inner = try arr.obj();
+                try item.write(&inner);
+                try inner.end();
+            }
+            try arr.end();
+        }
+        if (self.weekly_plan) |plan| {
+            var inner = try o.obj("weekly_plan");
+            try plan.write(&inner);
+            try inner.end();
+        }
+        if (self.weekly_items) |items| try writeWorkItems(o, "weekly_items", items);
     }
 
     fn writeWorkItems(o: *json.Obj, name: []const u8, items: []const WorkItem) !void {

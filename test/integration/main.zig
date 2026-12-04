@@ -31,6 +31,7 @@ const tests = [_]Test{
     .{ .name = "TestInstallConflictEnvelope", .func = install_tests.testInstallConflictEnvelope },
     .{ .name = "TestRoutineAliases", .func = cli_tests.testRoutineAliases },
     .{ .name = "TestBooleanFlagValue", .func = cli_tests.testBooleanFlagValue },
+    .{ .name = "TestPrepareFullAndReviewFull", .func = cli_tests.testPrepareFullAndReviewFull },
     .{ .name = "TestProcessReplayKeepsFields", .func = cli_tests.testProcessReplayKeepsFields },
     .{ .name = "TestExportNoReplace", .func = cli_tests.testExportNoReplace },
     .{ .name = "TestScopedPlanAndTrace", .func = cli_tests.testScopedPlanAndTrace },

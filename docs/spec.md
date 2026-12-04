@@ -276,10 +276,10 @@ One layer: `documents`. Prose cards and structured records share the table; `rec
 | Capture | `capture`, `inbox next` | `capture`, `inbox_next` | Pending/processed/discarded/deferred; deferred requires `review_after`. |
 | Process | `process --outcome K` | `process_capture` | Outcomes: `work_items` (requires titles), `reference` (free-text `--reason` pointer to a card), `immediate` (requires `--evidence`), `discard` (requires `--reason`), `defer` (requires `--review-after`); human gate for ambiguity. |
 | Work items | `show`, `find`, `list`, `move` | `find`, `read` | Lifecycles next/waiting/someday/archive; closure kinds; optimistic revision. |
-| Goal | `goal set/show/complete/cancel` | — | One active primary goal per profile. |
-| Plan | `prepare`, `plan`, `plan commit` | `prepare`, `commit_plan` | Daily/weekly; MIT/big_rock/batch; 1–3 MITs; commit requires human approval. |
+| Goal | `goal set/show/complete/cancel` | — | One active primary goal per profile; optional subgoals. |
+| Plan | `prepare`, `plan`, `plan commit` | `prepare`, `commit_plan` | Daily/weekly; MIT/big_rock/batch; 1–3 MITs; `prepare --full` includes weekly Big Rocks and active subgoals; commit requires human approval. |
 | Focus | `focus start/checkpoint/finish` | `focus_start`, `checkpoint`, `focus_finish` | One open focus per actor; checkpoints carry evidence/uncertainty/next action. |
-| Review | `review daily/weekly/monthly/yearly` | `record_review` | One per profile/kind/period; outcomes+coverage required. |
+| Review | `review daily/weekly/monthly/yearly`, `review show` | `record_review` | One per profile/kind/period; outcomes+coverage required; `review show --full` includes stored narrative and coverage with metrics. |
 | Routines | `routines due/done/add`, `due`, `routine` | — | Cadence daily/weekly; due reporting. |
 | Sources | `source add/apply/list/review/delete` | `sources`, `record_source_review`, `delete_source` | Registry + reported batches; `observed` rejected without trusted adapter. |
 | Contexts | `context add/list` | — | Scope-owned. |
