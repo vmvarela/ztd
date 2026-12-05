@@ -37,8 +37,56 @@ pub fn dupOpt(a: std.mem.Allocator, s: ?[]const u8) !?[]const u8 {
 
 /// Parses one of our own stored result documents back into its domain type.
 fn parseStored(comptime T: type, a: std.mem.Allocator, v: std.json.Value) !T {
-    return std.json.parseFromValueLeaky(T, a, v, .{ .ignore_unknown_fields = true }) catch
-        return errors.invalid("stored result is not valid JSON", .{});
+    return std.json.parseFromValueLeaky(T, a, v, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        else => return errors.invalid("stored result is not valid JSON", .{}),
+    };
+}
+
+fn scanEntity(comptime T: type, comptime specs: []const domain.FieldSpec, a: std.mem.Allocator, stmt: anytype) !T {
+    comptime {
+        @setEvalBranchQuota(20_000);
+        var seen: [256]bool = std.mem.zeroes([256]bool);
+        var count: usize = 0;
+        for (specs) |spec| if (spec.column) |col| {
+            if (seen[col]) @compileError("duplicate column index in FieldSpec");
+            seen[col] = true;
+            count += 1;
+        };
+        var i: usize = 0;
+        while (i < count) : (i += 1) if (!seen[i]) @compileError("gap in FieldSpec column indexes");
+    }
+    var out: T = std.mem.zeroes(T);
+    inline for (specs) |spec| {
+        if (spec.column) |col| {
+            @field(out, spec.field) = try scanField(spec.kind, @TypeOf(@field(out, spec.field)), a, stmt, col);
+        }
+    }
+    return out;
+}
+
+fn scanField(comptime kind: domain.FieldKind, comptime T: type, a: std.mem.Allocator, stmt: anytype, col: c_int) !T {
+    return switch (kind) {
+        .text => try dup(a, stmt.text(col)),
+        .opt_text => try dupOpt(a, stmt.optText(col)),
+        .empty_text => try dup(a, stmt.text(col)),
+        .int => stmt.int(col),
+        .boolean => stmt.int(col) != 0,
+        .ts => |ctx| try reformat(a, stmt.text(col), ctx),
+        .opt_ts => |ctx| if (stmt.optText(col)) |v| try reformat(a, v, ctx) else null,
+        .raw => try dupOpt(a, stmt.optText(col)),
+        .opt_json => blk: {
+            const v = stmt.optText(col) orelse break :blk null;
+            if (v.len == 0 or std.mem.eql(u8, v, "[]") or std.mem.eql(u8, v, "null")) break :blk null;
+            break :blk try dup(a, v);
+        },
+        .opt_json_nonempty => blk: {
+            const v = stmt.optText(col) orelse break :blk null;
+            if (v.len == 0 or std.mem.eql(u8, v, "{}")) break :blk null;
+            break :blk try dup(a, v);
+        },
+        .array_obj_nonempty => @compileError("JSON-only field cannot be scanned"),
+    };
 }
 
 pub fn fmtTs(a: std.mem.Allocator, ts: Timestamp) ![]const u8 {
@@ -1005,27 +1053,8 @@ fn parseProcessResult(a: std.mem.Allocator, stored: []const u8) !ProcessResult {
 
 // --------------------------------------------------------- work items
 
-fn scanWorkItem(a: std.mem.Allocator, stmt: sqlite.Statement) !domain.WorkItem {
-    const fields = stmt.text(16);
-    return .{
-        .id = try dup(a, stmt.text(0)),
-        .scope = try dup(a, stmt.text(1)),
-        .area_id = try dupOpt(a, stmt.optText(2)),
-        .project_id = try dupOpt(a, stmt.optText(3)),
-        .context_id = try dupOpt(a, stmt.optText(4)),
-        .title = try dup(a, stmt.text(5)),
-        .origin_capture_id = try dupOpt(a, stmt.optText(6)),
-        .lifecycle = try dup(a, stmt.text(7)),
-        .waiting_on = try dup(a, stmt.text(8)),
-        .due_at = try dupOpt(a, stmt.optText(9)),
-        .closure_kind = try dup(a, stmt.text(10)),
-        .closed_at = try dupOpt(a, stmt.optText(11)),
-        .resolution = try dup(a, stmt.text(12)),
-        .custom_fields_json = if (fields.len == 0 or std.mem.eql(u8, fields, "{}")) null else try dup(a, fields),
-        .revision = stmt.int(13),
-        .created_at = try reformat(a, stmt.text(14), "work_items.created_at"),
-        .updated_at = try reformat(a, stmt.text(15), "work_items.updated_at"),
-    };
+fn scanWorkItem(a: std.mem.Allocator, stmt: anytype) !domain.WorkItem {
+    return scanEntity(domain.WorkItem, &domain.work_item_specs, a, stmt);
 }
 
 pub fn getWorkItem(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: []const u8) !domain.WorkItem {
@@ -1421,16 +1450,8 @@ fn writeGoalRequest(w: *std.Io.Writer, cmd: GoalCmd) !void {
     try o.end();
 }
 
-fn scanGoal(a: std.mem.Allocator, stmt: sqlite.Statement) !domain.Goal {
-    return .{
-        .id = try dup(a, stmt.text(0)),
-        .profile_id = try dup(a, stmt.text(1)),
-        .kind = try dup(a, stmt.text(2)),
-        .start_on = try dup(a, stmt.text(3)),
-        .end_on = try dupOpt(a, stmt.optText(4)),
-        .statement = try dup(a, stmt.text(5)),
-        .status = try dup(a, stmt.text(6)),
-    };
+fn scanGoal(a: std.mem.Allocator, stmt: anytype) !domain.Goal {
+    return scanEntity(domain.Goal, &domain.goal_specs, a, stmt);
 }
 
 fn goalFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Goal {
@@ -1615,44 +1636,16 @@ fn writeCommitPlanRequest(w: *std.Io.Writer, cmd: CommitPlanCmd, decision: []con
     try o.end();
 }
 
-fn scanPlan(a: std.mem.Allocator, stmt: sqlite.Statement) !domain.Plan {
-    return .{
-        .id = try dup(a, stmt.text(0)),
-        .profile = try dup(a, stmt.text(1)),
-        .kind = try dup(a, stmt.text(2)),
-        .period = try dup(a, stmt.text(3)),
-        .status = try dup(a, stmt.text(4)),
-        .revision = stmt.int(5),
-        .created_at = try reformat(a, stmt.text(6), "plans.created_at"),
-        .updated_at = try reformat(a, stmt.text(7), "plans.updated_at"),
-    };
+fn scanPlan(a: std.mem.Allocator, stmt: anytype) !domain.Plan {
+    return scanEntity(domain.Plan, &domain.plan_specs, a, stmt);
 }
 
 fn planFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Plan {
     return parseStored(domain.Plan, a, v);
 }
 
-fn scanSource(a: std.mem.Allocator, stmt: sqlite.Statement) !domain.Source {
-    return .{
-        .id = try dup(a, stmt.text(0)),
-        .name = try dup(a, stmt.text(1)),
-        .scope = try dup(a, stmt.text(2)),
-        .kind = try dup(a, stmt.text(3)),
-        .connector = try dup(a, stmt.text(4)),
-        .provider = try dup(a, stmt.text(5)),
-        .connection_ref = try dup(a, stmt.text(6)),
-        .non_secret_query = try dup(a, stmt.text(7)),
-        .cadence = try dup(a, stmt.text(8)),
-        .auth_state = try dup(a, stmt.text(9)),
-        .coverage = try dup(a, stmt.text(10)),
-        .cursor = try dup(a, stmt.text(11)),
-        .last_attempt_at = try dupOpt(a, stmt.optText(12)),
-        .last_success_at = try dupOpt(a, stmt.optText(13)),
-        .created_at = try reformat(a, stmt.text(14), "sources.created_at"),
-        .updated_at = try reformat(a, stmt.text(15), "sources.updated_at"),
-        .reported_cursor = try dup(a, stmt.text(16)),
-        .last_reported_at = try dupOpt(a, stmt.optText(17)),
-    };
+fn scanSource(a: std.mem.Allocator, stmt: anytype) !domain.Source {
+    return scanEntity(domain.Source, &domain.source_specs, a, stmt);
 }
 
 pub fn listSources(s: *Store, a: std.mem.Allocator, b: domain.Binding) ![]domain.Source {
@@ -2066,19 +2059,8 @@ test "plan replay reauthorizes historical items and profile scopes" {
 
 // ---------------------------------------------------------------- focus
 
-fn scanCheckpoint(a: std.mem.Allocator, stmt: sqlite.Statement) !domain.Checkpoint {
-    const evidence = stmt.optText(4);
-    return .{
-        .id = try dup(a, stmt.text(0)),
-        .scope = try dup(a, stmt.text(1)),
-        .work_item_id = try dup(a, stmt.text(2)),
-        .result = try dup(a, stmt.text(3)),
-        .evidence_refs_json = if (evidence) |e| (if (std.mem.eql(u8, e, "[]") or std.mem.eql(u8, e, "null")) null else try dup(a, e)) else null,
-        .uncertainties = try dup(a, stmt.text(5)),
-        .next_action = try dup(a, stmt.text(6)),
-        .revision = stmt.int(7),
-        .created_at = try reformat(a, stmt.text(8), "checkpoints.created_at"),
-    };
+fn scanCheckpoint(a: std.mem.Allocator, stmt: anytype) !domain.Checkpoint {
+    return scanEntity(domain.Checkpoint, &domain.checkpoint_specs, a, stmt);
 }
 
 fn checkpointFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Checkpoint {
@@ -2509,15 +2491,7 @@ pub const RoutineCmd = struct {
 const routine_columns = "id, scope_id, kind, cadence, last_completed_at, active, revision";
 
 fn scanRoutine(a: std.mem.Allocator, stmt: anytype) !domain.Routine {
-    return .{
-        .id = try dup(a, stmt.text(0)),
-        .scope = try dup(a, stmt.text(1)),
-        .kind = try dup(a, stmt.text(2)),
-        .cadence = try dup(a, stmt.text(3)),
-        .last_completed_at = if (stmt.optText(4)) |v| try reformat(a, v, "routines.last_completed_at") else null,
-        .active = stmt.int(5) != 0,
-        .revision = stmt.int(6),
-    };
+    return scanEntity(domain.Routine, &domain.routine_specs, a, stmt);
 }
 
 fn weekdayName(name: []const u8) ?u8 {
@@ -2900,26 +2874,8 @@ fn validDocumentSlug(slug: []const u8) bool {
     return true;
 }
 
-fn scanDocument(a: std.mem.Allocator, stmt: sqlite.Statement) !domain.Document {
-    return .{
-        .id = try dup(a, stmt.text(0)),
-        .scope = try dup(a, stmt.text(1)),
-        .kind = try dup(a, stmt.text(2)),
-        .slug = try dup(a, stmt.text(3)),
-        .title = try dup(a, stmt.text(4)),
-        .body = try dup(a, stmt.text(5)),
-        .status = try dup(a, stmt.text(6)),
-        .revision = stmt.int(7),
-        .created_at = try reformat(a, stmt.text(8), "documents.created_at"),
-        .updated_at = try reformat(a, stmt.text(9), "documents.updated_at"),
-        .record_kind = try dupOpt(a, stmt.optText(10)),
-        .rationale = try dupOpt(a, stmt.optText(11)),
-        .options_json = try dupOpt(a, stmt.optText(12)),
-        .approved_by = try dupOpt(a, stmt.optText(13)),
-        .approved_at = try dupOpt(a, stmt.optText(14)),
-        .valid_from = try dupOpt(a, stmt.optText(15)),
-        .supersedes_id = try dupOpt(a, stmt.optText(16)),
-    };
+fn scanDocument(a: std.mem.Allocator, stmt: anytype) !domain.Document {
+    return scanEntity(domain.Document, &domain.document_specs, a, stmt);
 }
 
 fn documentFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Document {
@@ -4234,17 +4190,8 @@ fn sameProjectConfig(p: domain.Project, cmd: ProjectCmd, scope: []const u8) bool
         std.mem.eql(u8, p.clone_path, cmd.clone_path);
 }
 
-fn scanProjectRow(a: std.mem.Allocator, q: sqlite.Statement) !domain.Project {
-    return .{
-        .id = try dup(a, q.text(0)),
-        .scope = try dup(a, q.text(1)),
-        .area_id = try dupOpt(a, q.optText(2)),
-        .desired_outcome = try dup(a, q.text(3)),
-        .status = try dup(a, q.text(4)),
-        .repo_url = try dup(a, q.text(5)),
-        .clone_path = try dup(a, q.text(6)),
-        .revision = q.int(7),
-    };
+fn scanProjectRow(a: std.mem.Allocator, stmt: anytype) !domain.Project {
+    return scanEntity(domain.Project, &domain.project_specs, a, stmt);
 }
 
 const project_columns = "id, scope_id, area_id, desired_outcome, status, repo_url, clone_path, revision";

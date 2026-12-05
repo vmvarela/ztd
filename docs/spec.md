@@ -360,7 +360,7 @@ Integrations: OpenCode skills (`ztd`, `ztd-collect`, `ztd-do`, `ztd-knowledge`, 
 - `waiting` requires `waiting_on`; `archived` requires `closed_at` + `resolution`.
 - `deferred` capture requires `review_after`.
 - Optimistic concurrency via `revision` / `--expected N`.
-- Idempotency via `(command, idempotency_key, request_hash)`; replay returns the stored result. `request_hash` is `sha256` over canonical JSON of the request struct (fixed field order, HTML-escaping of `<`, `>`, `&`); the canonical marshaller keeps hashes stable across releases. Hashes written by the pre-cutover Go binary are not honored.
+- Idempotency via `(command, idempotency_key, request_hash)`; replay returns the stored result. `request_hash` is `sha256` over canonical JSON of the request struct (fixed field order, HTML-escaping of `<`, `>`, `&`); the canonical marshaller keeps hashes byte-identical to the Go default path, so a pre-cutover row with a matching hash still replays; the v2 legacy hash paths (`captureHashVersion`, pre-split manual captures, legacy doc-put keys) are not honored.
 - Append-only `history_events` for every mutation.
 - Scope enforcement on every read/write; a scoped agent cannot cross scopes.
 
