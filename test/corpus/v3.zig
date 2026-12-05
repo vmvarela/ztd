@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const harness = @import("harness.zig");
+const dbdump = @import("dbdump.zig");
 
 // ------------------------------------------------------------- time helpers
 
@@ -862,6 +863,22 @@ fn directoryConnector(t: *T) !void {
     const cov2 = try v3Str(t, rev2, "coverage");
     if (!std.mem.eql(u8, cov2, "complete")) return t.fail("rescan coverage \"{s}\", want complete", .{cov2});
 
+    // Rows ingested before v0.4.2 carry a seconds:size revision. A rescan must
+    // recognise them by content instead of capturing the same files again.
+    // Only one unchanged file is rewritten: a real pre-v0.4.2 database could
+    // never hold two rows for the same file in one second, and the unique
+    // index on the revision would reject that.
+    try dbdump.execSql(r.db, "UPDATE captures SET external_revision = printf('%d%s', " ++
+        "CAST(substr(external_revision, 4, instr(substr(external_revision, 4), ':') - 1) AS INTEGER) / 1000000000, " ++
+        "substr(substr(external_revision, 4), instr(substr(external_revision, 4), ':'))) " ++
+        "WHERE source_id = 'dir1' AND external_id LIKE '%/b.md'", t.a);
+    const legacy_scan = try v3Data(t, try v3OK(t, try r.run(&.{ "source", "scan", "--id", "dir1" })));
+    const legacy_caps = try v3Arr(t, legacy_scan, "captures");
+    if (legacy_caps.items.len != 0) {
+        const again = try v3Str(t, legacy_caps.items[0].object, "external_id");
+        return t.fail("legacy rescan recaptured {s}", .{again});
+    }
+
     const link_path = try std.fmt.allocPrint(t.a, "{s}/link.md", .{tree});
     std.Io.Dir.cwd().symLink(t.io, outside, link_path, .{}) catch |e|
         return t.fail("symlink: {s}", .{@errorName(e)});
@@ -926,11 +943,25 @@ fn exportV2(t: *T) !void {
     if (got != want_captures) return t.fail("restore counted {d} captures, want {d}", .{ got, want_captures });
     if (rt.get("links") == null) return t.fail("restore report lacks links", .{});
 
-    // Version 1 exports are no longer accepted, even with a complete body.
-    var v1_exp = exp;
-    try v1_exp.put(t.a, "version", .{ .integer = 1 });
-    const v1_path = try r.write("export_v1.json", try std.json.Stringify.valueAlloc(t.a, std.json.Value{ .object = v1_exp }, .{}));
-    _ = try v3Fail(t, try restore.run(&.{ "restore", "--from", v1_path }), "unsupported_format");
+    // Version 1 exports are rejected on their version, not on their shape:
+    // a complete v1 body (v2 tables minus links, plus knowledge_records) is
+    // still refused before any row is read.
+    var v1_tables = std.json.ObjectMap.empty;
+    var table_it = tables.iterator();
+    while (table_it.next()) |entry| {
+        if (std.mem.eql(u8, entry.key_ptr.*, "links")) continue;
+        try v1_tables.put(t.a, entry.key_ptr.*, entry.value_ptr.*);
+    }
+    try v1_tables.put(t.a, "knowledge_records", .{ .array = std.json.Array.init(t.a) });
+    var v1_body = std.json.ObjectMap.empty;
+    try v1_body.put(t.a, "format", .{ .string = "ztd-export" });
+    try v1_body.put(t.a, "version", .{ .integer = 1 });
+    try v1_body.put(t.a, "tables", .{ .object = v1_tables });
+    const v1_path = try r.write("export_v1.json", try std.json.Stringify.valueAlloc(t.a, std.json.Value{ .object = v1_body }, .{}));
+    var v1_restore = try t.newRunner();
+    errdefer v1_restore.deinit();
+    _ = try v3Fail(t, try v1_restore.run(&.{ "restore", "--from", v1_path }), "unsupported_format");
+    T.done(&v1_restore);
 
     T.done(&restore);
     T.done(&r);

@@ -676,6 +676,25 @@ fn writeHistoryPayload(w: *std.Io.Writer, payload: HistoryPayload) !void {
     try o.end();
 }
 
+/// Looks a stored result up under a key whose hash was not part of the key.
+/// A mismatch means a different request, so it returns null instead of failing;
+/// callers treat that as "no replay" and continue with the write.
+fn lookupLegacyIdem(
+    s: *Store,
+    a: std.mem.Allocator,
+    command: []const u8,
+    key: []const u8,
+    hash: *const [64]u8,
+) !?[]const u8 {
+    var stmt = try s.db.prepare(
+        "SELECT request_hash, result_json FROM idempotency_records WHERE command = ? AND idempotency_key = ?",
+    );
+    defer stmt.finalize();
+    try bindParams(stmt, .{ command, key });
+    if (try stmt.step() and std.mem.eql(u8, stmt.text(0), hash)) return try dup(a, stmt.text(1));
+    return null;
+}
+
 pub fn insertHistory(
     s: *Store,
     a: std.mem.Allocator,
@@ -2999,6 +3018,10 @@ fn putDocumentInTransaction(s: *Store, a: std.mem.Allocator, cmd: DocumentCmd, n
     const keyed = cmd.expected != 0 or cmd.draft_only;
     if (keyed) {
         if (try lookupIdemStmt(s, a, "doc put", key, &hash)) |stored| return docFromStored(a, stored);
+        // Releases before this key carried the hash stored the same request
+        // under scope|kind|slug|expected; a retry after upgrade must replay.
+        const legacy_key = try std.fmt.allocPrint(a, "{s}|{s}|{s}|{d}", .{ scope, cmd.kind, cmd.slug, cmd.expected });
+        if (try lookupLegacyIdem(s, a, "doc put", legacy_key, &hash)) |stored| return docFromStored(a, stored);
     }
     try requireScopeDeclared(s, scope);
 
@@ -3169,6 +3192,35 @@ test "unconditional document put compares current state" {
     try std.testing.expectEqual(@as(i64, 2), (try putDocument(&s, a, cmd, 1_700_000_001)).revision);
     cmd.body = "A";
     try std.testing.expectEqual(@as(i64, 3), (try putDocument(&s, a, cmd, 1_700_000_002)).revision);
+    try std.testing.expectEqual(@as(i64, 3), (try putDocument(&s, a, cmd, 1_700_000_003)).revision);
+}
+
+test "document put replays a row stored under the pre-hash key" {
+    var s = try Store.open(":memory:");
+    defer s.close();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    _ = try applyConfig(&s, a, &.{.{ .id = "personal", .kind = "personal" }}, &.{
+        .{ .id = "personal", .kind = "personal", .actor = "tester", .scopes = &.{"personal"} },
+    }, 1_700_000_000);
+    const b = domain.Binding{ .profile = "personal", .actor = "tester", .scopes = &.{"personal"} };
+    var cmd = DocumentCmd{ .binding = b, .kind = "knowledge", .slug = "example", .title = "Example", .body = "A" };
+    _ = try putDocument(&s, a, cmd, 1_700_000_000);
+    cmd.body = "B";
+    cmd.expected = 1;
+    _ = try putDocument(&s, a, cmd, 1_700_000_001);
+
+    // Older releases keyed the write without the request hash; the retry must
+    // still replay the stored revision instead of reporting a stale document.
+    var upd = try s.db.prepare("UPDATE idempotency_records SET idempotency_key = 'personal|knowledge|example|1' WHERE command = 'doc put'");
+    defer upd.finalize();
+    _ = try upd.step();
+    const replay = try putDocument(&s, a, cmd, 1_700_000_002);
+    try std.testing.expectEqual(@as(i64, 2), replay.revision);
+    try std.testing.expectEqualStrings("B", replay.body);
+
+    cmd.expected = 2;
     try std.testing.expectEqual(@as(i64, 3), (try putDocument(&s, a, cmd, 1_700_000_003)).revision);
 }
 
@@ -3814,6 +3866,20 @@ fn alreadyCaptured(s: *Store, scope: []const u8, source: []const u8, external_id
     return try q.step();
 }
 
+/// A file ingested before the nanosecond revision was stored with
+/// `seconds:size`; if that row's content hash still matches, it is the same
+/// file and must not be captured again just because its mtime moved.
+fn legacyCaptureMatches(s: *Store, scope: []const u8, source: []const u8, id: []const u8, revision: []const u8, text: []const u8) !bool {
+    var q = try s.db.prepare(
+        "SELECT content_hash FROM captures WHERE scope_id = ? AND source_id = ? AND external_id = ? AND external_revision = ?",
+    );
+    defer q.finalize();
+    try bindParams(q, .{ scope, source, id, revision });
+    const hash = sha256hex(text);
+    while (try q.step()) if (std.mem.eql(u8, q.text(0), &hash)) return true;
+    return false;
+}
+
 /// Walks a directory source and records one observed review. The cursor only
 /// moves when the window is complete: every root resolved and listed, no read
 /// failures, nothing truncated. A suspicious path (a symlink leaving its root)
@@ -3903,11 +3969,12 @@ pub fn scanDirectory(s: *Store, a: std.mem.Allocator, io: std.Io, b: domain.Bind
             const seconds = st.mtime.toSeconds();
             if (seconds > max_mtime) max_mtime = seconds;
             const revision = try std.fmt.allocPrint(a, "ns:{d}:{d}", .{ st.mtime.nanoseconds, st.size });
+            const legacy_revision = try std.fmt.allocPrint(a, "{d}:{d}", .{ seconds, st.size });
             // Files this source already ingested are skipped before the cap, so
             // a tree larger than the cap drains across scans instead of
             // re-reading the same head forever.
             if (try alreadyCaptured(s, src.scope, src.id, real, revision)) continue;
-            if (items.items.len >= 500) {
+            if (items.items.len >= 500 and !try alreadyCaptured(s, src.scope, src.id, real, legacy_revision)) {
                 truncated = true;
                 continue;
             }
@@ -3930,6 +3997,11 @@ pub fn scanDirectory(s: *Store, a: std.mem.Allocator, io: std.Io, b: domain.Bind
                 }
             }
             if (trimmed(tail).len == 0) continue;
+            if (try legacyCaptureMatches(s, src.scope, src.id, real, legacy_revision, tail)) continue;
+            if (items.items.len >= 500) {
+                truncated = true;
+                continue;
+            }
             const uri = try std.fmt.allocPrint(a, "file://{s}", .{real});
             var metadata: ?[]const u8 = null;
             if (st.size > 64 * 1024) {
