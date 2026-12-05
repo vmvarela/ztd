@@ -73,6 +73,22 @@ pub fn scopeArgs(stmt: sqlite.Statement, start: c_int, b: domain.Binding) !c_int
     return idx;
 }
 
+/// Binds a tuple in order, picking the SQLite type from the Zig type:
+/// `[]const u8` binds text, `?[]const u8` binds nullable text, integers bind
+/// as integers. The index is positional, so the tuple must mirror the SQL.
+fn bindParams(stmt: sqlite.Statement, params: anytype) !void {
+    var idx: c_int = 1;
+    inline for (params) |value| {
+        switch (@typeInfo(@TypeOf(value))) {
+            .pointer => try stmt.bindText(idx, value),
+            .optional => try stmt.bindOptText(idx, value),
+            .int, .comptime_int => try stmt.bindInt(idx, value),
+            else => @compileError("bindParams: unsupported type " ++ @typeName(@TypeOf(value))),
+        }
+        idx += 1;
+    }
+}
+
 fn isBusyMessage(msg: []const u8) bool {
     return std.mem.indexOf(u8, msg, "busy") != null or std.mem.indexOf(u8, msg, "locked") != null;
 }
@@ -163,7 +179,7 @@ pub fn applyConfig(
         const name = if (sc.name.len == 0) sc.id else sc.name;
         var sel = try s.db.prepare("SELECT kind, name FROM scopes WHERE id = ?");
         defer sel.finalize();
-        try sel.bindText(1, sc.id);
+        try bindParams(sel, .{sc.id});
         if (try sel.step()) {
             const existing_kind = sel.text(0);
             const existing_name = sel.text(1);
@@ -174,10 +190,7 @@ pub fn applyConfig(
         } else {
             var ins = try s.db.prepare("INSERT INTO scopes (id, name, kind, created_at) VALUES (?, ?, ?, ?)");
             defer ins.finalize();
-            try ins.bindText(1, sc.id);
-            try ins.bindText(2, name);
-            try ins.bindText(3, sc.kind);
-            try ins.bindText(4, now_s);
+            try bindParams(ins, .{ sc.id, name, sc.kind, now_s });
             _ = try ins.step();
             scope_entries[i] = .{ .id = sc.id, .existed = false };
         }
@@ -191,7 +204,7 @@ pub fn applyConfig(
         {
             var sel = try s.db.prepare("SELECT kind, owner_actor_id FROM profiles WHERE id = ?");
             defer sel.finalize();
-            try sel.bindText(1, p.id);
+            try bindParams(sel, .{p.id});
             if (try sel.step()) {
                 found = true;
                 existing_kind = try dup(a, sel.text(0));
@@ -212,7 +225,7 @@ pub fn applyConfig(
             if (kinds.contains(sc)) continue;
             var sel = try s.db.prepare("SELECT kind FROM scopes WHERE id = ?");
             defer sel.finalize();
-            try sel.bindText(1, sc);
+            try bindParams(sel, .{sc});
             if (!try sel.step()) return errors.invalid("unknown scope reference {s}", .{sc});
             try kinds.put(sc, try dup(a, sel.text(0)));
         }
@@ -227,13 +240,11 @@ pub fn applyConfig(
             for (p.scopes) |sc| {
                 var has = try s.db.prepare("SELECT 1 FROM profile_scopes WHERE profile_id = ? AND scope_id = ?");
                 defer has.finalize();
-                try has.bindText(1, p.id);
-                try has.bindText(2, sc);
+                try bindParams(has, .{ p.id, sc });
                 if (try has.step()) continue;
                 var ins = try s.db.prepare("INSERT INTO profile_scopes (profile_id, scope_id) VALUES (?, ?)");
                 defer ins.finalize();
-                try ins.bindText(1, p.id);
-                try ins.bindText(2, sc);
+                try bindParams(ins, .{ p.id, sc });
                 _ = try ins.step();
                 missing += 1;
             }
@@ -245,17 +256,12 @@ pub fn applyConfig(
                 "INSERT INTO profiles (id, name, kind, owner_actor_id, timezone, status) VALUES (?, ?, ?, ?, ?, 'active')",
             );
             defer ins.finalize();
-            try ins.bindText(1, p.id);
-            try ins.bindText(2, name);
-            try ins.bindText(3, p.kind);
-            try ins.bindText(4, p.actor);
-            try ins.bindText(5, tz);
+            try bindParams(ins, .{ p.id, name, p.kind, p.actor, tz });
             _ = try ins.step();
             for (p.scopes) |sc| {
                 var link = try s.db.prepare("INSERT INTO profile_scopes (profile_id, scope_id) VALUES (?, ?)");
                 defer link.finalize();
-                try link.bindText(1, p.id);
-                try link.bindText(2, sc);
+                try bindParams(link, .{ p.id, sc });
                 _ = try link.step();
             }
             profile_entries[i] = .{ .id = p.id, .existed = false };
@@ -270,13 +276,13 @@ pub fn profileScopes(s: *Store, a: std.mem.Allocator, profile: []const u8) ![]co
     {
         var check = try s.db.prepare("SELECT 1 FROM profiles WHERE id = ?");
         defer check.finalize();
-        try check.bindText(1, profile);
+        try bindParams(check, .{profile});
         if (!try check.step()) return errors.fail(.not_found, "profile {s} not found", .{profile});
     }
     var list = std.ArrayList([]const u8).empty;
     var stmt = try s.db.prepare("SELECT scope_id FROM profile_scopes WHERE profile_id = ? ORDER BY rowid");
     defer stmt.finalize();
-    try stmt.bindText(1, profile);
+    try bindParams(stmt, .{profile});
     while (try stmt.step()) try list.append(a, try dup(a, stmt.text(0)));
     return list.items;
 }
@@ -394,7 +400,7 @@ pub fn capture(s: *Store, a: std.mem.Allocator, cmd: CaptureCmd, now: Timestamp)
     {
         var q = try s.db.prepare("SELECT request_hash, result_json FROM idempotency_records WHERE command = 'capture' AND idempotency_key = ?");
         defer q.finalize();
-        try q.bindText(1, cmd.key);
+        try bindParams(q, .{cmd.key});
         if (try q.step()) {
             const cap = try parseCaptureResult(a, q.text(1));
             if (!std.mem.eql(u8, q.text(0), &hash))
@@ -407,7 +413,7 @@ pub fn capture(s: *Store, a: std.mem.Allocator, cmd: CaptureCmd, now: Timestamp)
     if (cmd.source_id.len != 0) {
         var ref = try s.db.prepare("SELECT scope_id FROM sources WHERE id = ?");
         defer ref.finalize();
-        try ref.bindText(1, source);
+        try bindParams(ref, .{source});
         if (!try ref.step()) return errors.fail(.not_found, "source {s} not found", .{source});
         if (!std.mem.eql(u8, ref.text(0), scope)) {
             return errors.fail(.scope_denied, "source {s} belongs to scope {s}, not {s}", .{ source, ref.text(0), scope });
@@ -419,10 +425,7 @@ pub fn capture(s: *Store, a: std.mem.Allocator, cmd: CaptureCmd, now: Timestamp)
             "SELECT 1 FROM captures WHERE scope_id = ? AND source_id = ? AND external_id = ? AND external_revision = ?",
         );
         defer dupq.finalize();
-        try dupq.bindText(1, scope);
-        try dupq.bindText(2, source);
-        try dupq.bindText(3, ext_id);
-        try dupq.bindText(4, cmd.external_rev.?);
+        try bindParams(dupq, .{ scope, source, ext_id, cmd.external_rev.? });
         if (try dupq.step()) {
             return errors.fail(.conflict, "capture with external identity {s}/{s}/{s} already exists in scope {s}", .{
                 source, ext_id, cmd.external_rev.?, scope,
@@ -445,16 +448,10 @@ pub fn capture(s: *Store, a: std.mem.Allocator, cmd: CaptureCmd, now: Timestamp)
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, 1)",
         );
         defer ins.finalize();
-        try ins.bindText(1, id);
-        try ins.bindText(2, scope);
-        try ins.bindText(3, source);
-        try ins.bindOptText(4, cmd.external_id);
-        try ins.bindOptText(5, cmd.external_rev);
-        try ins.bindText(6, cmd.text);
-        try ins.bindText(7, content_hash);
-        try ins.bindOptText(8, cmd.source_uri);
-        try ins.bindOptText(9, occurred);
-        try ins.bindText(10, now_s);
+        try bindParams(ins, .{
+            id,           scope,          source,   cmd.external_id, cmd.external_rev, cmd.text,
+            content_hash, cmd.source_uri, occurred, now_s,
+        });
         _ = try ins.step();
     }
 
@@ -590,14 +587,16 @@ pub fn insertHistory(
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     );
     defer stmt.finalize();
-    try stmt.bindText(1, entity);
-    try stmt.bindText(2, id);
-    try stmt.bindOptText(3, if (scope.len == 0) null else scope);
-    try stmt.bindOptText(4, if (profile.len == 0) null else profile);
-    try stmt.bindText(5, event);
-    try stmt.bindInt(6, rev);
-    try stmt.bindText(7, aw.written());
-    try stmt.bindText(8, now_s);
+    try bindParams(stmt, .{
+        entity,
+        id,
+        if (scope.len == 0) null else scope,
+        if (profile.len == 0) null else profile,
+        event,
+        rev,
+        aw.written(),
+        now_s,
+    });
     _ = try stmt.step();
 }
 
@@ -617,13 +616,7 @@ pub fn insertLink(
         "INSERT OR IGNORE INTO links (from_type, from_id, to_type, to_id, relation, scope_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
     );
     defer stmt.finalize();
-    try stmt.bindText(1, from_type);
-    try stmt.bindText(2, from_id);
-    try stmt.bindText(3, to_type);
-    try stmt.bindText(4, to_id);
-    try stmt.bindText(5, relation);
-    try stmt.bindText(6, scope);
-    try stmt.bindText(7, try fmtTs(a, now));
+    try bindParams(stmt, .{ from_type, from_id, to_type, to_id, relation, scope, try fmtTs(a, now) });
     _ = try stmt.step();
 }
 
@@ -640,8 +633,7 @@ pub fn lookupIdemStmt(
         "SELECT request_hash, result_json FROM idempotency_records WHERE command = ? AND idempotency_key = ?",
     );
     defer stmt.finalize();
-    try stmt.bindText(1, command);
-    try stmt.bindText(2, key);
+    try bindParams(stmt, .{ command, key });
     if (!try stmt.step()) return null;
     if (!std.mem.eql(u8, stmt.text(0), hash)) {
         return errors.fail(.idempotency_conflict, "idempotency key \"{s}\" was already used with a different payload", .{key});
@@ -665,11 +657,7 @@ pub fn writeIdem(
         "INSERT INTO idempotency_records (command, idempotency_key, request_hash, result_json, created_at) VALUES (?, ?, ?, ?, ?)",
     );
     defer stmt.finalize();
-    try stmt.bindText(1, command);
-    try stmt.bindText(2, key);
-    try stmt.bindText(3, hash);
-    try stmt.bindText(4, aw.written());
-    try stmt.bindText(5, now_s);
+    try bindParams(stmt, .{ command, key, hash, aw.written(), now_s });
     _ = try stmt.step();
 }
 
@@ -781,7 +769,7 @@ pub fn getCapture(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: []cons
     const sql = try std.fmt.allocPrint(a, "SELECT " ++ capture_columns ++ " FROM captures WHERE id = ? AND scope_id IN ({s})", .{clause});
     var stmt = try s.db.prepare(sql);
     defer stmt.finalize();
-    try stmt.bindText(1, id);
+    try bindParams(stmt, .{id});
     _ = try scopeArgs(stmt, 2, b);
     if (!try stmt.step()) return rowAccessError(s, "captures", "capture", id);
     return scanCapture(a, stmt);
@@ -897,15 +885,7 @@ pub fn process(s: *Store, a: std.mem.Allocator, cmd: ProcessCmd, decision: []con
                         "VALUES (?, ?, ?, ?, ?, ?, ?, 'next', NULL, NULL, NULL, NULL, NULL, 1, ?, ?, '{}')",
                 );
                 defer ins.finalize();
-                try ins.bindText(1, id);
-                try ins.bindText(2, cap.scope);
-                try ins.bindOptText(3, cmd.outcome.area_id);
-                try ins.bindOptText(4, cmd.outcome.project_id);
-                try ins.bindOptText(5, cmd.outcome.context_id);
-                try ins.bindText(6, title);
-                try ins.bindText(7, cap.id);
-                try ins.bindText(8, now_s);
-                try ins.bindText(9, now_s);
+                try bindParams(ins, .{ id, cap.scope, cmd.outcome.area_id, cmd.outcome.project_id, cmd.outcome.context_id, title, cap.id, now_s, now_s });
                 _ = try ins.step();
             }
             const item = domain.WorkItem{
@@ -936,19 +916,13 @@ pub fn process(s: *Store, a: std.mem.Allocator, cmd: ProcessCmd, decision: []con
                 "WHERE id = ? AND scope_id = ? AND revision = ?",
         );
         defer upd.finalize();
-        try upd.bindText(1, state);
         // The whole outcome, not just its kind: the reason and evidence the
         // command demanded must survive somewhere a reader can see them.
         var oj = std.Io.Writer.Allocating.init(a);
         var oo = try jsonw.Obj.init(&oj.writer);
         try cmd.outcome.write(&oo);
         try oo.end();
-        try upd.bindText(2, oj.written());
-        try upd.bindOptText(3, review_after);
-        try upd.bindInt(4, cap.revision + 1);
-        try upd.bindText(5, cap.id);
-        try upd.bindText(6, cap.scope);
-        try upd.bindInt(7, cap.revision);
+        try bindParams(upd, .{ state, oj.written(), review_after, cap.revision + 1, cap.id, cap.scope, cap.revision });
         _ = try upd.step();
         if (c.sqlite3_changes(s.db.handle) != 1) {
             return errors.fail(.stale_revision, "capture {s} changed concurrently", .{cmd.id});
@@ -974,7 +948,7 @@ fn getCaptureInTx(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: []cons
     const sql = try std.fmt.allocPrint(a, "SELECT " ++ capture_columns ++ " FROM captures WHERE id = ? AND scope_id IN ({s})", .{clause});
     var stmt = try s.db.prepare(sql);
     defer stmt.finalize();
-    try stmt.bindText(1, id);
+    try bindParams(stmt, .{id});
     _ = try scopeArgs(stmt, 2, b);
     if (!try stmt.step()) return rowAccessError(s, "captures", "capture", id);
     return scanCapture(a, stmt);
@@ -991,7 +965,7 @@ fn checkSameScope(s: *Store, table: []const u8, noun: []const u8, id: []const u8
     const sql = std.fmt.bufPrint(&sql_buf, "SELECT scope_id FROM {s} WHERE id = ?", .{table}) catch unreachable;
     var stmt = try s.db.prepare(sql);
     defer stmt.finalize();
-    try stmt.bindText(1, id);
+    try bindParams(stmt, .{id});
     if (!try stmt.step()) return errors.invalid("unknown {s} reference {s}", .{ noun, id });
     if (!std.mem.eql(u8, stmt.text(0), scope)) {
         return errors.fail(.scope_denied, "{s} {s} belongs to scope {s}, not {s}", .{ noun, id, stmt.text(0), scope });
@@ -1054,7 +1028,7 @@ pub fn getWorkItem(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: []con
     const sql = try std.fmt.allocPrint(a, "SELECT " ++ work_item_columns ++ " FROM work_items WHERE id = ? AND scope_id IN ({s})", .{clause});
     var stmt = try s.db.prepare(sql);
     defer stmt.finalize();
-    try stmt.bindText(1, id);
+    try bindParams(stmt, .{id});
     _ = try scopeArgs(stmt, 2, b);
     if (!try stmt.step()) return rowAccessError(s, "work_items", "work item", id);
     return scanWorkItem(a, stmt);
@@ -1287,18 +1261,20 @@ pub fn moveWorkItem(s: *Store, a: std.mem.Allocator, cmd: MoveCmd, now: Timestam
                 "resolution = ?, custom_fields = ?, revision = ?, updated_at = ? WHERE id = ? AND scope_id = ? AND revision = ?",
         );
         defer upd.finalize();
-        try upd.bindText(1, item.title);
-        try upd.bindText(2, item.lifecycle);
-        try upd.bindOptText(3, if (item.waiting_on.len == 0) null else item.waiting_on);
-        try upd.bindOptText(4, if (item.closure_kind.len == 0) null else item.closure_kind);
-        try upd.bindOptText(5, item.closed_at);
-        try upd.bindOptText(6, if (item.resolution.len == 0) null else item.resolution);
-        try upd.bindText(7, fields_json);
-        try upd.bindInt(8, item.revision);
-        try upd.bindText(9, item.updated_at);
-        try upd.bindText(10, item.id);
-        try upd.bindText(11, item.scope);
-        try upd.bindInt(12, item.revision - 1);
+        try bindParams(upd, .{
+            item.title,
+            item.lifecycle,
+            if (item.waiting_on.len == 0) null else item.waiting_on,
+            if (item.closure_kind.len == 0) null else item.closure_kind,
+            item.closed_at,
+            if (item.resolution.len == 0) null else item.resolution,
+            fields_json,
+            item.revision,
+            item.updated_at,
+            item.id,
+            item.scope,
+            item.revision - 1,
+        });
         _ = try upd.step();
         if (c.sqlite3_changes(s.db.handle) != 1) {
             return errors.fail(.stale_revision, "work item {s} changed concurrently", .{item.id});
@@ -1495,7 +1471,7 @@ pub fn setGoal(s: *Store, a: std.mem.Allocator, cmd_in: GoalCmd, now: Timestamp)
     {
         var stmt = try s.db.prepare("SELECT 1 FROM profiles WHERE id = ?");
         defer stmt.finalize();
-        try stmt.bindText(1, cmd.binding.profile);
+        try bindParams(stmt, .{cmd.binding.profile});
         if (!try stmt.step()) return errors.fail(.not_found, "profile {s} does not exist", .{cmd.binding.profile});
     }
     if (std.mem.eql(u8, cmd.kind, "primary")) {
@@ -1503,7 +1479,7 @@ pub fn setGoal(s: *Store, a: std.mem.Allocator, cmd_in: GoalCmd, now: Timestamp)
             "SELECT id FROM goals WHERE profile_id = ? AND kind = 'primary' AND status = 'active' LIMIT 1",
         );
         defer stmt.finalize();
-        try stmt.bindText(1, cmd.binding.profile);
+        try bindParams(stmt, .{cmd.binding.profile});
         if (try stmt.step()) {
             return errors.fail(.conflict, "profile {s} already has active primary goal {s}", .{ cmd.binding.profile, stmt.text(0) });
         }
@@ -1517,14 +1493,7 @@ pub fn setGoal(s: *Store, a: std.mem.Allocator, cmd_in: GoalCmd, now: Timestamp)
                 "VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)",
         );
         defer ins.finalize();
-        try ins.bindText(1, id);
-        try ins.bindText(2, cmd.binding.profile);
-        try ins.bindText(3, cmd.kind);
-        try ins.bindText(4, cmd.start_on);
-        try ins.bindOptText(5, if (cmd.end_on.len == 0) null else cmd.end_on);
-        try ins.bindText(6, cmd.statement);
-        try ins.bindText(7, now_s);
-        try ins.bindText(8, now_s);
+        try bindParams(ins, .{ id, cmd.binding.profile, cmd.kind, cmd.start_on, if (cmd.end_on.len == 0) null else cmd.end_on, cmd.statement, now_s, now_s });
         _ = try ins.step();
     }
     const goal = domain.Goal{
@@ -1548,7 +1517,7 @@ pub fn activeGoal(s: *Store, a: std.mem.Allocator, b: domain.Binding) !?domain.G
         "SELECT " ++ goal_columns ++ " FROM goals WHERE profile_id = ? AND kind = 'primary' AND status = 'active' LIMIT 1",
     );
     defer stmt.finalize();
-    try stmt.bindText(1, b.profile);
+    try bindParams(stmt, .{b.profile});
     if (!try stmt.step()) return null;
     return try scanGoal(a, stmt);
 }
@@ -1559,7 +1528,7 @@ fn activeSubgoals(s: *Store, a: std.mem.Allocator, profile: []const u8) ![]const
             "ORDER BY start_on ASC, id ASC",
     );
     defer stmt.finalize();
-    try stmt.bindText(1, profile);
+    try bindParams(stmt, .{profile});
     var goals: std.ArrayList(domain.Goal) = .empty;
     while (try stmt.step()) try goals.append(a, try scanGoal(a, stmt));
     return goals.items;
@@ -1571,7 +1540,7 @@ fn primaryGoal(s: *Store, a: std.mem.Allocator, profile: []const u8) !?domain.Go
             "ORDER BY created_at DESC, id DESC LIMIT 1",
     );
     defer stmt.finalize();
-    try stmt.bindText(1, profile);
+    try bindParams(stmt, .{profile});
     if (!try stmt.step()) return null;
     return try scanGoal(a, stmt);
 }
@@ -1594,9 +1563,7 @@ pub fn setGoalStatus(s: *Store, a: std.mem.Allocator, b: domain.Binding, status:
     {
         var upd = try s.db.prepare("UPDATE goals SET status = ?, updated_at = ? WHERE id = ? AND status = 'active'");
         defer upd.finalize();
-        try upd.bindText(1, status);
-        try upd.bindText(2, now_s);
-        try upd.bindText(3, goal.id);
+        try bindParams(upd, .{ status, now_s, goal.id });
         _ = try upd.step();
         if (s.db.changes() != 1) return errors.fail(.conflict, "goal {s} changed concurrently", .{goal.id});
     }
@@ -1727,9 +1694,7 @@ fn loadPlan(s: *Store, a: std.mem.Allocator, profile: []const u8, kind: []const 
         "SELECT " ++ plan_columns ++ " FROM plans WHERE profile_id = ? AND kind = ? AND period = ?",
     );
     defer stmt.finalize();
-    try stmt.bindText(1, profile);
-    try stmt.bindText(2, kind);
-    try stmt.bindText(3, period);
+    try bindParams(stmt, .{ profile, kind, period });
     if (!try stmt.step()) return null;
     var plan = try scanPlan(a, stmt);
     var items = std.ArrayList(domain.PlanItem).empty;
@@ -1737,7 +1702,7 @@ fn loadPlan(s: *Store, a: std.mem.Allocator, profile: []const u8, kind: []const 
         "SELECT work_item_id, role, position FROM plan_items WHERE plan_id = ? ORDER BY position ASC",
     );
     defer q.finalize();
-    try q.bindText(1, plan.id);
+    try bindParams(q, .{plan.id});
     while (try q.step()) {
         try items.append(a, .{
             .work_item_id = try dup(a, q.text(0)),
@@ -1760,7 +1725,7 @@ pub fn prepare(s: *Store, a: std.mem.Allocator, b: domain.Binding, date_in: []co
     {
         var stmt = try s.db.prepare("SELECT 1 FROM profiles WHERE id = ?");
         defer stmt.finalize();
-        try stmt.bindText(1, b.profile);
+        try bindParams(stmt, .{b.profile});
         if (!try stmt.step()) return errors.fail(.not_found, "profile {s} not found", .{b.profile});
     }
     var brief = domain.PlanBrief{
@@ -1818,7 +1783,7 @@ pub fn prepare(s: *Store, a: std.mem.Allocator, b: domain.Binding, date_in: []co
                     "FROM checkpoints WHERE work_item_id = ? ORDER BY revision DESC LIMIT 1",
             );
             defer q.finalize();
-            try q.bindText(1, item.id);
+            try bindParams(q, .{item.id});
             if (try q.step()) try cps.append(a, try scanCheckpoint(a, q));
         }
         brief.mits = mits.items;
@@ -2036,9 +2001,7 @@ pub fn commitPlan(s: *Store, a: std.mem.Allocator, cmd: CommitPlanCmd, decision:
         plan.created_at = p.created_at;
         var upd = try s.db.prepare("UPDATE plans SET status = 'committed', revision = ?, updated_at = ? WHERE id = ?");
         defer upd.finalize();
-        try upd.bindInt(1, next_rev);
-        try upd.bindText(2, now_s);
-        try upd.bindText(3, plan_id);
+        try bindParams(upd, .{ next_rev, now_s, plan_id });
         _ = try upd.step();
     } else {
         var ins = try s.db.prepare(
@@ -2046,19 +2009,13 @@ pub fn commitPlan(s: *Store, a: std.mem.Allocator, cmd: CommitPlanCmd, decision:
                 "VALUES (?, ?, ?, ?, 'committed', ?, ?, ?)",
         );
         defer ins.finalize();
-        try ins.bindText(1, plan_id);
-        try ins.bindText(2, cmd.binding.profile);
-        try ins.bindText(3, cmd.kind);
-        try ins.bindText(4, cmd.period);
-        try ins.bindInt(5, next_rev);
-        try ins.bindText(6, now_s);
-        try ins.bindText(7, now_s);
+        try bindParams(ins, .{ plan_id, cmd.binding.profile, cmd.kind, cmd.period, next_rev, now_s, now_s });
         _ = try ins.step();
     }
     {
         var del = try s.db.prepare("DELETE FROM plan_items WHERE plan_id = ?");
         defer del.finalize();
-        try del.bindText(1, plan_id);
+        try bindParams(del, .{plan_id});
         _ = try del.step();
     }
     var items = std.ArrayList(domain.PlanItem).empty;
@@ -2067,10 +2024,7 @@ pub fn commitPlan(s: *Store, a: std.mem.Allocator, cmd: CommitPlanCmd, decision:
             "INSERT INTO plan_items (plan_id, work_item_id, role, position) VALUES (?, ?, ?, ?)",
         );
         defer ins.finalize();
-        try ins.bindText(1, plan_id);
-        try ins.bindText(2, it.work_item_id);
-        try ins.bindText(3, it.role);
-        try ins.bindInt(4, it.position);
+        try bindParams(ins, .{ plan_id, it.work_item_id, it.role, it.position });
         _ = try ins.step();
         try insertLink(s, a, "plan", plan_id, "work_item", it.work_item_id, "produced", cmd.binding.scopes[0], now);
         try items.append(a, .{ .work_item_id = it.work_item_id, .role = it.role, .position = it.position });
@@ -2235,7 +2189,7 @@ fn lastCheckpoint(s: *Store, a: std.mem.Allocator, work_item_id: []const u8) !?d
             "FROM checkpoints WHERE work_item_id = ? ORDER BY revision DESC LIMIT 1",
     );
     defer stmt.finalize();
-    try stmt.bindText(1, work_item_id);
+    try bindParams(stmt, .{work_item_id});
     if (!try stmt.step()) return null;
     return try scanCheckpoint(a, stmt);
 }
@@ -2269,7 +2223,7 @@ pub fn startFocus(s: *Store, a: std.mem.Allocator, cmd: FocusStartCmd, now: Time
     {
         var stmt = try s.db.prepare("SELECT id FROM focus_sessions WHERE actor_id = ? AND ended_at IS NULL");
         defer stmt.finalize();
-        try stmt.bindText(1, cmd.binding.actor);
+        try bindParams(stmt, .{cmd.binding.actor});
         if (try stmt.step()) {
             return errors.fail(.focus_conflict, "actor {s} already has open focus {s}", .{ cmd.binding.actor, stmt.text(0) });
         }
@@ -2283,11 +2237,7 @@ pub fn startFocus(s: *Store, a: std.mem.Allocator, cmd: FocusStartCmd, now: Time
                 "VALUES (?, ?, ?, ?, ?, NULL, NULL, 1)",
         );
         defer ins.finalize();
-        try ins.bindText(1, id);
-        try ins.bindText(2, cmd.binding.profile);
-        try ins.bindText(3, cmd.binding.actor);
-        try ins.bindText(4, item.id);
-        try ins.bindText(5, now_s);
+        try bindParams(ins, .{ id, cmd.binding.profile, cmd.binding.actor, item.id, now_s });
         _ = try ins.step();
     }
     try insertLink(s, a, "work_item", item.id, "focus_session", id, "produced", item.scope, now);
@@ -2333,8 +2283,7 @@ pub fn recordCheckpoint(s: *Store, a: std.mem.Allocator, cmd: CheckpointCmd, now
     {
         var stmt = try s.db.prepare("SELECT id FROM focus_sessions WHERE actor_id = ? AND work_item_id = ? AND ended_at IS NULL");
         defer stmt.finalize();
-        try stmt.bindText(1, cmd.binding.actor);
-        try stmt.bindText(2, item.id);
+        try bindParams(stmt, .{ cmd.binding.actor, item.id });
         if (!try stmt.step()) {
             return errors.fail(.focus_conflict, "actor {s} has no open focus on work item {s}", .{ cmd.binding.actor, item.id });
         }
@@ -2344,7 +2293,7 @@ pub fn recordCheckpoint(s: *Store, a: std.mem.Allocator, cmd: CheckpointCmd, now
     {
         var stmt = try s.db.prepare("SELECT COALESCE(MAX(revision), 0) + 1 FROM checkpoints WHERE work_item_id = ?");
         defer stmt.finalize();
-        try stmt.bindText(1, item.id);
+        try bindParams(stmt, .{item.id});
         if (try stmt.step()) rev = stmt.int(0);
     }
     var evidence_json = std.Io.Writer.Allocating.init(a);
@@ -2358,16 +2307,7 @@ pub fn recordCheckpoint(s: *Store, a: std.mem.Allocator, cmd: CheckpointCmd, now
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         );
         defer ins.finalize();
-        try ins.bindText(1, id);
-        try ins.bindText(2, item.scope);
-        try ins.bindText(3, item.id);
-        try ins.bindText(4, focus_id);
-        try ins.bindText(5, cmd.result);
-        try ins.bindText(6, evidence_json.written());
-        try ins.bindOptText(7, if (cmd.uncertain.len == 0) null else cmd.uncertain);
-        try ins.bindOptText(8, if (cmd.next_action.len == 0) null else cmd.next_action);
-        try ins.bindInt(9, rev);
-        try ins.bindText(10, now_s);
+        try bindParams(ins, .{ id, item.scope, item.id, focus_id, cmd.result, evidence_json.written(), if (cmd.uncertain.len == 0) null else cmd.uncertain, if (cmd.next_action.len == 0) null else cmd.next_action, rev, now_s });
         _ = try ins.step();
     }
     try insertLink(s, a, "focus_session", focus_id, "checkpoint", id, "produced", item.scope, now);
@@ -2419,7 +2359,7 @@ pub fn finishFocus(s: *Store, a: std.mem.Allocator, cmd: FocusFinishCmd, now: Ti
             "SELECT profile_id, actor_id, work_item_id, started_at, ended_at, outcome, revision FROM focus_sessions WHERE id = ?",
         );
         defer stmt.finalize();
-        try stmt.bindText(1, cmd.focus);
+        try bindParams(stmt, .{cmd.focus});
         if (!try stmt.step()) return errors.fail(.not_found, "focus {s} does not exist", .{cmd.focus});
         focus.profile = try dup(a, stmt.text(0));
         focus.actor = try dup(a, stmt.text(1));
@@ -2439,10 +2379,7 @@ pub fn finishFocus(s: *Store, a: std.mem.Allocator, cmd: FocusFinishCmd, now: Ti
     {
         var upd = try s.db.prepare("UPDATE focus_sessions SET ended_at = ?, outcome = ?, revision = ? WHERE id = ? AND ended_at IS NULL");
         defer upd.finalize();
-        try upd.bindText(1, now_s);
-        try upd.bindOptText(2, if (cmd.outcome.len == 0) null else cmd.outcome);
-        try upd.bindInt(3, revision + 1);
-        try upd.bindText(4, cmd.focus);
+        try bindParams(upd, .{ now_s, if (cmd.outcome.len == 0) null else cmd.outcome, revision + 1, cmd.focus });
         _ = try upd.step();
         if (s.db.changes() != 1) return errors.fail(.invalid_transition, "focus {s} is already finished", .{cmd.focus});
     }
@@ -2541,9 +2478,7 @@ pub fn recordReview(s: *Store, a: std.mem.Allocator, cmd: ReviewCmd, derive: boo
             "SELECT id, revision, created_at FROM reviews WHERE profile_id = ? AND kind = ? AND period = ?",
         );
         defer stmt.finalize();
-        try stmt.bindText(1, cmd.binding.profile);
-        try stmt.bindText(2, cmd.kind);
-        try stmt.bindText(3, cmd.period);
+        try bindParams(stmt, .{ cmd.binding.profile, cmd.kind, cmd.period });
         if (try stmt.step()) {
             existing_id = try dup(a, stmt.text(0));
             rev = stmt.int(1) + 1;
@@ -2560,12 +2495,7 @@ pub fn recordReview(s: *Store, a: std.mem.Allocator, cmd: ReviewCmd, derive: boo
             "UPDATE reviews SET outcomes = ?, coverage = ?, completion_state = ?, revision = ?, metrics_json = ? WHERE id = ?",
         );
         defer upd.finalize();
-        try upd.bindText(1, cmd.outcomes);
-        try upd.bindText(2, cmd.coverage);
-        try upd.bindText(3, state);
-        try upd.bindInt(4, rev);
-        try upd.bindText(5, metrics_json);
-        try upd.bindText(6, id);
+        try bindParams(upd, .{ cmd.outcomes, cmd.coverage, state, rev, metrics_json, id });
         _ = try upd.step();
     } else {
         var ins = try s.db.prepare(
@@ -2573,16 +2503,7 @@ pub fn recordReview(s: *Store, a: std.mem.Allocator, cmd: ReviewCmd, derive: boo
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         );
         defer ins.finalize();
-        try ins.bindText(1, id);
-        try ins.bindText(2, cmd.binding.profile);
-        try ins.bindText(3, cmd.kind);
-        try ins.bindText(4, cmd.period);
-        try ins.bindText(5, cmd.outcomes);
-        try ins.bindText(6, cmd.coverage);
-        try ins.bindText(7, state);
-        try ins.bindText(8, now_s);
-        try ins.bindInt(9, rev);
-        try ins.bindText(10, metrics_json);
+        try bindParams(ins, .{ id, cmd.binding.profile, cmd.kind, cmd.period, cmd.outcomes, cmd.coverage, state, now_s, rev, metrics_json });
         _ = try ins.step();
     }
     const review = domain.Review{
@@ -2678,12 +2599,12 @@ pub fn addRoutine(s: *Store, a: std.mem.Allocator, cmd: RoutineCmd) !domain.Rout
     errdefer s.rollback();
     var exists = try s.db.prepare("SELECT 1 FROM scopes WHERE id = ?");
     defer exists.finalize();
-    try exists.bindText(1, scope);
+    try bindParams(exists, .{scope});
     if (!try exists.step()) return errors.invalid("unknown scope reference {s}", .{scope});
     // routines.id is the primary key, so the guard has to be global.
     var dup_check = try s.db.prepare("SELECT 1 FROM routines WHERE id = ?");
     defer dup_check.finalize();
-    try dup_check.bindText(1, id);
+    try bindParams(dup_check, .{id});
     if (try dup_check.step()) return errors.fail(.conflict, "routine {s} already exists", .{id});
 
     const last_text: ?[]const u8 = if (last_day) |d| try fmtTs(a, d) else null;
@@ -2691,10 +2612,7 @@ pub fn addRoutine(s: *Store, a: std.mem.Allocator, cmd: RoutineCmd) !domain.Rout
         "INSERT INTO routines (id, scope_id, kind, cadence, last_completed_at, active, revision) VALUES (?, ?, 'routine', ?, ?, 1, 1)",
     );
     defer ins.finalize();
-    try ins.bindText(1, id);
-    try ins.bindText(2, scope);
-    try ins.bindText(3, cadence);
-    try ins.bindOptText(4, last_text);
+    try bindParams(ins, .{ id, scope, cadence, last_text });
     _ = try ins.step();
     try s.commit();
 
@@ -2749,7 +2667,7 @@ pub fn completeRoutine(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: [
     try w.writeAll(")");
     var stmt = try s.db.prepare(sql_buf.written());
     defer stmt.finalize();
-    try stmt.bindText(1, id);
+    try bindParams(stmt, .{id});
     _ = try scopeArgs(stmt, 2, b);
     if (!try stmt.step()) return rowAccessError(s, "routines", "routine", id);
     var r = try scanRoutine(a, stmt);
@@ -2758,10 +2676,7 @@ pub fn completeRoutine(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: [
     const day_text = try fmtTs(a, day);
     var upd = try s.db.prepare("UPDATE routines SET last_completed_at = ?, revision = ? WHERE id = ? AND scope_id = ?");
     defer upd.finalize();
-    try upd.bindText(1, day_text);
-    try upd.bindInt(2, r.revision + 1);
-    try upd.bindText(3, id);
-    try upd.bindText(4, r.scope);
+    try bindParams(upd, .{ day_text, r.revision + 1, id, r.scope });
     _ = try upd.step();
     try s.commit();
 
@@ -2978,8 +2893,7 @@ pub fn runCheck(s: *Store, a: std.mem.Allocator, b: ?domain.Binding) !CheckRepor
         const q = "SELECT r.id FROM reviews r WHERE r.kind = 'daily' AND r.profile_id = ? AND EXISTS (SELECT 1 FROM calendar_review_assertions cra WHERE cra.profile_id = r.profile_id) AND NOT EXISTS (SELECT 1 FROM calendar_review_assertions cra WHERE cra.profile_id = r.profile_id AND cra.actor_id = ? AND cra.local_date = r.period)";
         var stmt = try s.db.prepare(q);
         defer stmt.finalize();
-        try stmt.bindText(1, binding.profile);
-        try stmt.bindText(2, binding.actor);
+        try bindParams(stmt, .{ binding.profile, binding.actor });
         while (try stmt.step()) try run.fail("daily review {s} has no calendar assertion", .{stmt.text(0)});
     }
 
@@ -3068,7 +2982,7 @@ fn documentFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Document {
 fn requireScopeDeclared(s: *Store, scope: []const u8) !void {
     var stmt = try s.db.prepare("SELECT 1 FROM scopes WHERE id = ?");
     defer stmt.finalize();
-    try stmt.bindText(1, scope);
+    try bindParams(stmt, .{scope});
     if (!try stmt.step()) return errors.invalid("unknown scope reference {s}", .{scope});
 }
 
@@ -3182,9 +3096,7 @@ fn putDocumentInTransaction(s: *Store, a: std.mem.Allocator, cmd: DocumentCmd, n
     {
         var q = try s.db.prepare("SELECT " ++ document_columns ++ " FROM documents WHERE scope_id = ? AND kind = ? AND slug = ?");
         defer q.finalize();
-        try q.bindText(1, scope);
-        try q.bindText(2, cmd.kind);
-        try q.bindText(3, cmd.slug);
+        try bindParams(q, .{ scope, cmd.kind, cmd.slug });
         if (try q.step()) existing = try scanDocument(a, q);
     }
 
@@ -3225,9 +3137,7 @@ fn putDocumentInTransaction(s: *Store, a: std.mem.Allocator, cmd: DocumentCmd, n
         if (existing) |e| {
             var q = try s.db.prepare("SELECT 1 FROM links WHERE from_type = 'document' AND from_id = ? AND to_type = ? AND to_id = ? AND relation = 'evidence'");
             defer q.finalize();
-            try q.bindText(1, e.id);
-            try q.bindText(2, ev_kind);
-            try q.bindText(3, ev_id);
+            try bindParams(q, .{ e.id, ev_kind, ev_id });
             if (!try q.step()) evidence_changed = true;
         } else evidence_changed = true;
     }
@@ -3289,21 +3199,7 @@ fn putDocumentInTransaction(s: *Store, a: std.mem.Allocator, cmd: DocumentCmd, n
                 "WHERE id = ? AND scope_id = ? AND kind = ? AND slug = ?",
         );
         defer up.finalize();
-        try up.bindText(1, out.title);
-        try up.bindText(2, out.body);
-        try up.bindText(3, out.status);
-        try up.bindInt(4, out.revision);
-        try up.bindText(5, out.updated_at);
-        try up.bindOptText(6, out.record_kind);
-        try up.bindOptText(7, out.rationale);
-        try up.bindOptText(8, out.options_json);
-        try up.bindOptText(9, out.approved_by);
-        try up.bindOptText(10, out.approved_at);
-        try up.bindOptText(11, out.valid_from);
-        try up.bindText(12, out.id);
-        try up.bindText(13, scope);
-        try up.bindText(14, cmd.kind);
-        try up.bindText(15, cmd.slug);
+        try bindParams(up, .{ out.title, out.body, out.status, out.revision, out.updated_at, out.record_kind, out.rationale, out.options_json, out.approved_by, out.approved_at, out.valid_from, out.id, scope, cmd.kind, cmd.slug });
         _ = try up.step();
     } else {
         const id = try std.fmt.allocPrint(a, "doc:{s}:{s}:{s}", .{ scope, cmd.kind, cmd.slug });
@@ -3331,22 +3227,7 @@ fn putDocumentInTransaction(s: *Store, a: std.mem.Allocator, cmd: DocumentCmd, n
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         );
         defer ins.finalize();
-        try ins.bindText(1, out.id);
-        try ins.bindText(2, out.scope);
-        try ins.bindText(3, out.kind);
-        try ins.bindText(4, out.slug);
-        try ins.bindText(5, out.title);
-        try ins.bindText(6, out.body);
-        try ins.bindText(7, out.status);
-        try ins.bindInt(8, out.revision);
-        try ins.bindText(9, out.created_at);
-        try ins.bindText(10, out.updated_at);
-        try ins.bindOptText(11, out.record_kind);
-        try ins.bindOptText(12, out.rationale);
-        try ins.bindOptText(13, out.options_json);
-        try ins.bindOptText(14, out.approved_by);
-        try ins.bindOptText(15, out.approved_at);
-        try ins.bindOptText(16, out.valid_from);
+        try bindParams(ins, .{ out.id, out.scope, out.kind, out.slug, out.title, out.body, out.status, out.revision, out.created_at, out.updated_at, out.record_kind, out.rationale, out.options_json, out.approved_by, out.approved_at, out.valid_from });
         _ = try ins.step();
     }
 
@@ -3578,7 +3459,7 @@ fn sameSourceConfig(a: domain.Source, cmd: SourceCmd) bool {
 fn loadSourceAny(s: *Store, a: std.mem.Allocator, id: []const u8) !?domain.Source {
     var q = try s.db.prepare("SELECT " ++ source_columns ++ " FROM sources WHERE id = ?");
     defer q.finalize();
-    try q.bindText(1, id);
+    try bindParams(q, .{id});
     if (!try q.step()) return null;
     return try scanSource(a, q);
 }
@@ -3588,7 +3469,7 @@ fn loadSourceScope(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: []con
     const sql = try std.fmt.allocPrint(a, "SELECT " ++ source_columns ++ " FROM sources WHERE id = ? AND scope_id IN ({s})", .{clause});
     var q = try s.db.prepare(sql);
     defer q.finalize();
-    try q.bindText(1, id);
+    try bindParams(q, .{id});
     _ = try scopeArgs(q, 2, b);
     if (!try q.step()) return rowAccessError(s, "sources", "source", id);
     return try scanSource(a, q);
@@ -3597,7 +3478,7 @@ fn loadSourceScope(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: []con
 fn refuseReusedSourceId(s: *Store, id: []const u8) !void {
     var q = try s.db.prepare("SELECT 1 FROM history_events WHERE entity_type = 'source' AND entity_id = ? AND event = 'deleted' LIMIT 1");
     defer q.finalize();
-    try q.bindText(1, id);
+    try bindParams(q, .{id});
     if (try q.step()) {
         return errors.fail(.conflict, "source id {s} was deleted and cannot be reused; choose another id", .{id});
     }
@@ -3638,19 +3519,7 @@ pub fn addSource(s: *Store, a: std.mem.Allocator, cmd: SourceCmd, now: Timestamp
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, NULL, ?, ?)",
     );
     defer ins.finalize();
-    try ins.bindText(1, src.id);
-    try ins.bindText(2, src.name);
-    try ins.bindText(3, src.scope);
-    try ins.bindText(4, src.kind);
-    try ins.bindText(5, src.connector);
-    try ins.bindText(6, src.provider);
-    try ins.bindText(7, src.connection_ref);
-    try ins.bindText(8, src.non_secret_query);
-    try ins.bindText(9, src.cadence);
-    try ins.bindText(10, src.auth_state);
-    try ins.bindText(11, src.coverage);
-    try ins.bindText(12, src.created_at);
-    try ins.bindText(13, src.updated_at);
+    try bindParams(ins, .{ src.id, src.name, src.scope, src.kind, src.connector, src.provider, src.connection_ref, src.non_secret_query, src.cadence, src.auth_state, src.coverage, src.created_at, src.updated_at });
     _ = try ins.step();
     try insertHistory(s, a, "source", src.id, "created", src.scope, "", 1, .{ .source = src }, now);
     try s.commit();
@@ -3726,9 +3595,7 @@ pub fn deleteSource(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: []co
         "(SELECT count(*) FROM source_reviews WHERE source_id = ?)", .{});
     var q = try s.db.prepare(sql);
     defer q.finalize();
-    try q.bindText(1, id);
-    try q.bindText(2, src.scope);
-    try q.bindText(3, id);
+    try bindParams(q, .{ id, src.scope, id });
     _ = try q.step();
     const captures = q.int(0);
     const reviews = q.int(1);
@@ -3737,8 +3604,7 @@ pub fn deleteSource(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: []co
     }
     var del = try s.db.prepare("DELETE FROM sources WHERE id = ? AND scope_id = ?");
     defer del.finalize();
-    try del.bindText(1, id);
-    try del.bindText(2, src.scope);
+    try bindParams(del, .{ id, src.scope });
     _ = try del.step();
     try insertHistory(s, a, "source", src.id, "deleted", src.scope, "", 1, .{ .source = src }, now);
     if (key.len > 0) try writeIdem(s, a, "source_delete", key, &hash, .{ .source = src }, now);
@@ -3929,19 +3795,11 @@ fn recordSourceReviewWithHash(s: *Store, a: std.mem.Allocator, cmd: SourceReview
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );
     defer ins.finalize();
-    try ins.bindText(1, review.id);
-    try ins.bindText(2, review.source_id);
-    try ins.bindText(3, review.batch_id);
-    try ins.bindText(4, cmd.key);
-    try ins.bindText(5, hash);
-    try ins.bindText(6, review.result_kind);
-    try ins.bindText(7, review.coverage);
     var rj = std.Io.Writer.Allocating.init(a);
     var rjo = try jsonw.Obj.init(&rj.writer);
     try review.retrieval.write(&rjo);
     try rjo.end();
-    try ins.bindText(8, rj.written());
-    try ins.bindText(9, review.created_at);
+    try bindParams(ins, .{ review.id, review.source_id, review.batch_id, cmd.key, hash, review.result_kind, review.coverage, rj.written(), review.created_at });
     _ = ins.step() catch |e| {
         if (e == error.Ztd) {
             const msg = errors.detail();
@@ -3963,10 +3821,7 @@ fn recordSourceReviewWithHash(s: *Store, a: std.mem.Allocator, cmd: SourceReview
                 "SELECT 1 FROM captures WHERE scope_id = ? AND source_id = ? AND external_id = ? AND external_revision = ?",
             );
             defer q.finalize();
-            try q.bindText(1, src.scope);
-            try q.bindText(2, src.id);
-            try q.bindText(3, item.external_id);
-            try q.bindText(4, item.external_revision);
+            try bindParams(q, .{ src.scope, src.id, item.external_id, item.external_revision });
             if (try q.step()) continue;
         }
         const cap_id = try std.fmt.allocPrint(a, "C-{s}-{d:0>3}", .{
@@ -3998,20 +3853,7 @@ fn recordSourceReviewWithHash(s: *Store, a: std.mem.Allocator, cmd: SourceReview
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, 1)",
         );
         defer ci.finalize();
-        try ci.bindText(1, cap.id);
-        try ci.bindText(2, cap.scope);
-        try ci.bindText(3, cap.source_id);
-        try ci.bindText(4, review.id);
-        try ci.bindText(5, cmd.batch_id);
-        try ci.bindText(6, item.provider_metadata_summary orelse "{}");
-        try ci.bindOptText(7, cap.external_id);
-        try ci.bindOptText(8, cap.external_revision);
-        try ci.bindText(9, cap.original_text);
-        try ci.bindText(10, cap.content_hash);
-        try ci.bindOptText(11, cap.source_uri);
-        try ci.bindOptText(12, try metadataBodyRef(a, item.provider_metadata_summary));
-        try ci.bindOptText(13, cap.occurred_at);
-        try ci.bindText(14, cap.captured_at);
+        try bindParams(ci, .{ cap.id, cap.scope, cap.source_id, review.id, cmd.batch_id, item.provider_metadata_summary orelse "{}", cap.external_id, cap.external_revision, cap.original_text, cap.content_hash, cap.source_uri, try metadataBodyRef(a, item.provider_metadata_summary), cap.occurred_at, cap.captured_at });
         _ = try ci.step();
         try insertHistory(s, a, "capture", cap.id, "captured", cap.scope, "", 1, .{ .capture = cap }, now);
         try insertLink(s, a, "source_review", review.id, "capture", cap.id, "produced", cap.scope, now);
@@ -4025,14 +3867,7 @@ fn recordSourceReviewWithHash(s: *Store, a: std.mem.Allocator, cmd: SourceReview
             "reported_cursor = ?, last_reported_at = ? WHERE id = ?",
     );
     defer up.finalize();
-    try up.bindText(1, coverage);
-    try up.bindText(2, now_s);
-    try up.bindOptText(3, last_success);
-    try up.bindText(4, cursor);
-    try up.bindText(5, now_s);
-    try up.bindText(6, reported_cursor);
-    try up.bindOptText(7, last_reported);
-    try up.bindText(8, src.id);
+    try bindParams(up, .{ coverage, now_s, last_success, cursor, now_s, reported_cursor, last_reported, src.id });
     _ = try up.step();
 
     try insertHistory(s, a, "source_review", review.id, "recorded", src.scope, "", 1, .{ .source_review = review }, now);
@@ -4113,10 +3948,7 @@ fn alreadyCaptured(s: *Store, scope: []const u8, source: []const u8, external_id
         "SELECT 1 FROM captures WHERE scope_id = ? AND source_id = ? AND external_id = ? AND external_revision = ? LIMIT 1",
     );
     defer q.finalize();
-    try q.bindText(1, scope);
-    try q.bindText(2, source);
-    try q.bindText(3, external_id);
-    try q.bindText(4, revision);
+    try bindParams(q, .{ scope, source, external_id, revision });
     return try q.step();
 }
 
@@ -4302,7 +4134,7 @@ pub fn addScope(s: *Store, a: std.mem.Allocator, cmd: ScopeCmd, now: Timestamp) 
     {
         var q = try s.db.prepare("SELECT id, name, kind, created_at FROM scopes WHERE id = ?");
         defer q.finalize();
-        try q.bindText(1, cmd.id);
+        try bindParams(q, .{cmd.id});
         if (try q.step()) existing = .{
             .id = try dup(a, q.text(0)),
             .name = try dup(a, q.text(1)),
@@ -4324,10 +4156,7 @@ pub fn addScope(s: *Store, a: std.mem.Allocator, cmd: ScopeCmd, now: Timestamp) 
     };
     var ins = try s.db.prepare("INSERT INTO scopes (id, name, kind, created_at) VALUES (?, ?, ?, ?)");
     defer ins.finalize();
-    try ins.bindText(1, out.id);
-    try ins.bindText(2, out.name);
-    try ins.bindText(3, out.kind);
-    try ins.bindText(4, out.created_at);
+    try bindParams(ins, .{ out.id, out.name, out.kind, out.created_at });
     _ = try ins.step();
     return out;
 }
@@ -4344,8 +4173,7 @@ pub fn addContext(s: *Store, a: std.mem.Allocator, cmd: ContextCmd, now: Timesta
     {
         var q = try s.db.prepare("SELECT id, scope_id, name, revision FROM contexts WHERE scope_id = ? AND name = ?");
         defer q.finalize();
-        try q.bindText(1, scope);
-        try q.bindText(2, cmd.name);
+        try bindParams(q, .{ scope, cmd.name });
         if (try q.step()) {
             const existing: domain.Context = .{
                 .id = try dup(a, q.text(0)),
@@ -4365,9 +4193,7 @@ pub fn addContext(s: *Store, a: std.mem.Allocator, cmd: ContextCmd, now: Timesta
     };
     var ins = try s.db.prepare("INSERT INTO contexts (id, scope_id, name, revision) VALUES (?, ?, ?, 1)");
     defer ins.finalize();
-    try ins.bindText(1, out.id);
-    try ins.bindText(2, out.scope);
-    try ins.bindText(3, out.name);
+    try bindParams(ins, .{ out.id, out.scope, out.name });
     _ = try ins.step();
     try insertHistory(s, a, "context", out.id, "created", scope, "", 1, .{ .context = out }, now);
     try s.commit();
@@ -4495,7 +4321,7 @@ pub fn addProject(s: *Store, a: std.mem.Allocator, cmd: ProjectCmd, now: Timesta
     {
         var q = try s.db.prepare("SELECT " ++ project_columns ++ " FROM projects WHERE id = ?");
         defer q.finalize();
-        try q.bindText(1, cmd.id);
+        try bindParams(q, .{cmd.id});
         if (try q.step()) {
             const existing = try scanProjectRow(a, q);
             if (!sameProjectConfig(existing, cmd, scope)) {
@@ -4520,12 +4346,7 @@ pub fn addProject(s: *Store, a: std.mem.Allocator, cmd: ProjectCmd, now: Timesta
             "VALUES (?, ?, NULL, ?, ?, ?, ?, 1)",
     );
     defer ins.finalize();
-    try ins.bindText(1, out.id);
-    try ins.bindText(2, out.scope);
-    try ins.bindText(3, out.desired_outcome);
-    try ins.bindText(4, out.status);
-    try ins.bindText(5, out.repo_url);
-    try ins.bindText(6, out.clone_path);
+    try bindParams(ins, .{ out.id, out.scope, out.desired_outcome, out.status, out.repo_url, out.clone_path });
     _ = try ins.step();
     try insertHistory(s, a, "project", out.id, "created", scope, "", 1, .{ .project = out }, now);
     try s.commit();
@@ -4548,7 +4369,7 @@ pub fn getProject(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: []cons
     const sql = try std.fmt.allocPrint(a, "SELECT " ++ project_columns ++ " FROM projects WHERE id = ? AND scope_id IN ({s})", .{try scopeFilter(a, b.scopes.len)});
     var q = try s.db.prepare(sql);
     defer q.finalize();
-    try q.bindText(1, id);
+    try bindParams(q, .{id});
     _ = try scopeArgs(q, 2, b);
     if (!try q.step()) return errors.fail(.not_found, "project {s} not found", .{id});
     return try scanProjectRow(a, q);
@@ -4584,15 +4405,7 @@ pub fn applySources(s: *Store, a: std.mem.Allocator, cmds: []const SourceCmd, no
                     "non_secret_query = ?, cadence = ?, updated_at = ? WHERE id = ?",
             );
             defer upd.finalize();
-            try upd.bindText(1, cmd.name);
-            try upd.bindText(2, cmd.kind);
-            try upd.bindText(3, cmd.connector);
-            try upd.bindText(4, cmd.provider);
-            try upd.bindText(5, cmd.connection_ref);
-            try upd.bindText(6, cmd.non_secret_query);
-            try upd.bindText(7, cmd.cadence);
-            try upd.bindText(8, now_s);
-            try upd.bindText(9, cmd.id);
+            try bindParams(upd, .{ cmd.name, cmd.kind, cmd.connector, cmd.provider, cmd.connection_ref, cmd.non_secret_query, cmd.cadence, now_s, cmd.id });
             _ = try upd.step();
             const updated = domain.Source{
                 .id = existing.id,
@@ -4639,19 +4452,7 @@ pub fn applySources(s: *Store, a: std.mem.Allocator, cmds: []const SourceCmd, no
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, NULL, ?, ?)",
         );
         defer ins.finalize();
-        try ins.bindText(1, src.id);
-        try ins.bindText(2, src.name);
-        try ins.bindText(3, src.scope);
-        try ins.bindText(4, src.kind);
-        try ins.bindText(5, src.connector);
-        try ins.bindText(6, src.provider);
-        try ins.bindText(7, src.connection_ref);
-        try ins.bindText(8, src.non_secret_query);
-        try ins.bindText(9, src.cadence);
-        try ins.bindText(10, src.auth_state);
-        try ins.bindText(11, src.coverage);
-        try ins.bindText(12, src.created_at);
-        try ins.bindText(13, src.updated_at);
+        try bindParams(ins, .{ src.id, src.name, src.scope, src.kind, src.connector, src.provider, src.connection_ref, src.non_secret_query, src.cadence, src.auth_state, src.coverage, src.created_at, src.updated_at });
         _ = try ins.step();
         try insertHistory(s, a, "source", src.id, "created", src.scope, "", 1, .{ .source = src }, now);
         try out.append(a, src);
@@ -4782,7 +4583,7 @@ fn columnSet(s: *Store, a: std.mem.Allocator, table: []const u8) !std.StringHash
     var set = std.StringHashMap(void).init(a);
     var q = try s.db.prepare("SELECT name FROM pragma_table_info(?)");
     defer q.finalize();
-    try q.bindText(1, table);
+    try bindParams(q, .{table});
     while (try q.step()) try set.put(try dup(a, q.text(0)), {});
     return set;
 }
@@ -4913,7 +4714,7 @@ pub fn snapshot(s: *Store, a: std.mem.Allocator, io: std.Io, out: []const u8) ![
     }
     var stmt = try s.db.prepare("VACUUM INTO ?");
     defer stmt.finalize();
-    try stmt.bindText(1, abs);
+    try bindParams(stmt, .{abs});
     _ = stmt.step() catch {
         const msg = s.db.errmsg();
         if (std.mem.indexOf(u8, msg, "already exists") != null) {
@@ -4934,7 +4735,7 @@ pub fn inboxStats(s: *Store, a: std.mem.Allocator, b: domain.Binding, now: Times
         "FROM captures WHERE scope_id IN ({s})", .{try scopeFilter(a, b.scopes.len)});
     var stmt = try s.db.prepare(sql);
     defer stmt.finalize();
-    try stmt.bindText(1, try fmtTs(a, now));
+    try bindParams(stmt, .{try fmtTs(a, now)});
     _ = try scopeArgs(stmt, 2, b);
     _ = try stmt.step();
     const pending = stmt.int(0);
@@ -4976,14 +4777,14 @@ fn traceLabel(a: std.mem.Allocator, s: *Store, id: []const u8) ![]const u8 {
     if (std.mem.startsWith(u8, id, "T-")) {
         var q = try s.db.prepare("SELECT title FROM work_items WHERE id = ?");
         defer q.finalize();
-        try q.bindText(1, id);
+        try bindParams(q, .{id});
         if (try q.step()) return dup(a, q.text(0));
         return "";
     }
     if (std.mem.startsWith(u8, id, "doc:")) {
         var q = try s.db.prepare("SELECT title FROM documents WHERE id = ?");
         defer q.finalize();
-        try q.bindText(1, id);
+        try bindParams(q, .{id});
         if (try q.step()) return dup(a, q.text(0));
         return "";
     }
@@ -5007,8 +4808,7 @@ pub fn externalEdges(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: []c
             "ORDER BY relation, from_id, to_id",
     );
     defer q.finalize();
-    try q.bindText(1, id);
-    try q.bindText(2, id);
+    try bindParams(q, .{ id, id });
     var edges: std.ArrayList(TraceEdge) = .empty;
     while (try q.step()) {
         if (!try entityVisible(s, b, q.text(1), q.text(2)) or !try entityVisible(s, b, q.text(3), q.text(4))) continue;
@@ -5032,8 +4832,7 @@ pub fn traceEntity(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: []con
             "ORDER BY relation, from_id, to_id",
     );
     defer q.finalize();
-    try q.bindText(1, id);
-    try q.bindText(2, id);
+    try bindParams(q, .{ id, id });
     var edges: std.ArrayList(TraceEdge) = .empty;
     while (try q.step()) {
         if (!try entityVisible(s, b, q.text(1), q.text(2)) or !try entityVisible(s, b, q.text(3), q.text(4))) continue;
@@ -5075,7 +4874,7 @@ fn entityVisible(s: *Store, b: domain.Binding, kind: []const u8, id: []const u8)
         return false;
     var q = try s.db.prepare(sql);
     defer q.finalize();
-    try q.bindText(1, id);
+    try bindParams(q, .{id});
     if (!try q.step()) return false;
     if (q.optText(0)) |scope| if (!b.allows(scope)) return false;
     if (q.optText(1)) |profile| if (!std.mem.eql(u8, profile, b.profile)) return false;
@@ -5150,11 +4949,7 @@ pub fn supersedeDocument(
             "UPDATE documents SET status = ?, revision = ?, updated_at = ?, supersedes_id = ? WHERE id = ?",
         );
         defer up.finalize();
-        try up.bindText(1, doc.status);
-        try up.bindInt(2, doc.revision);
-        try up.bindText(3, doc.updated_at);
-        try up.bindOptText(4, doc.supersedes_id);
-        try up.bindText(5, doc.id);
+        try bindParams(up, .{ doc.status, doc.revision, doc.updated_at, doc.supersedes_id, doc.id });
         _ = try up.step();
     }
     try insertLink(s, a, "document", new.id, "document", old.id, "supersedes", scope, now);
@@ -5188,7 +4983,7 @@ pub fn proposeLearning(s: *Store, a: std.mem.Allocator, cmd: LearnCmd, now: Time
     {
         var q = try s.db.prepare("SELECT profile_id FROM reviews WHERE id = ?");
         defer q.finalize();
-        try q.bindText(1, cmd.review);
+        try bindParams(q, .{cmd.review});
         if (try q.step()) profile = try dup(a, q.text(0));
     }
     const review_profile = profile orelse
@@ -5202,9 +4997,7 @@ pub fn proposeLearning(s: *Store, a: std.mem.Allocator, cmd: LearnCmd, now: Time
     {
         var q = try s.db.prepare("SELECT " ++ document_columns ++ " FROM documents WHERE scope_id = ? AND kind = ? AND slug = ?");
         defer q.finalize();
-        try q.bindText(1, scope);
-        try q.bindText(2, "knowledge");
-        try q.bindText(3, cmd.slug);
+        try bindParams(q, .{ scope, "knowledge", cmd.slug });
         if (try q.step()) existing = try scanDocument(a, q);
     }
     const want_title = if (cmd.title.len > 0) cmd.title else cmd.slug;
@@ -5416,9 +5209,7 @@ fn computeMetrics(s: *Store, a: std.mem.Allocator, b: domain.Binding, kind: []co
                 "WHERE p.profile_id = ? AND p.kind = 'daily' AND p.period >= ? AND p.period <= ?",
         );
         defer q.finalize();
-        try q.bindText(1, b.profile);
-        try q.bindText(2, range.start_date);
-        try q.bindText(3, range.end_date);
+        try bindParams(q, .{ b.profile, range.start_date, range.end_date });
         if (try q.step()) {
             plan_items = sumInt(q, 0);
             mit_planned = sumInt(q, 1);
@@ -5455,9 +5246,7 @@ fn computeMetrics(s: *Store, a: std.mem.Allocator, b: domain.Binding, kind: []co
             "SELECT started_at, ended_at FROM focus_sessions WHERE profile_id = ? AND started_at >= ? AND started_at < ?",
         );
         defer q.finalize();
-        try q.bindText(1, b.profile);
-        try q.bindText(2, try fmtTs(a, range.start));
-        try q.bindText(3, try fmtTs(a, range.end));
+        try bindParams(q, .{ b.profile, try fmtTs(a, range.start), try fmtTs(a, range.end) });
         while (try q.step()) {
             focus_sessions += 1;
             if (q.optText(1)) |ended| {
@@ -5505,7 +5294,7 @@ fn linkMeasured(s: *Store, a: std.mem.Allocator, b: domain.Binding, kind: []cons
     {
         var q = try s.db.prepare("SELECT id FROM goals WHERE profile_id = ? AND kind = 'primary' AND status = 'active' LIMIT 1");
         defer q.finalize();
-        try q.bindText(1, b.profile);
+        try bindParams(q, .{b.profile});
         if (try q.step()) try insertLink(s, a, "review", review_id, "goal", q.text(0), "measured", scope, now);
     }
     const range = try periodRange(a, kind, period);
@@ -5515,9 +5304,7 @@ fn linkMeasured(s: *Store, a: std.mem.Allocator, b: domain.Binding, kind: []cons
             "WHERE p.profile_id = ? AND p.kind = 'daily' AND p.period >= ? AND p.period <= ? AND w.project_id IS NOT NULL",
     );
     defer q.finalize();
-    try q.bindText(1, b.profile);
-    try q.bindText(2, range.start_date);
-    try q.bindText(3, range.end_date);
+    try bindParams(q, .{ b.profile, range.start_date, range.end_date });
     while (try q.step()) {
         try insertLink(s, a, "review", review_id, "project", q.text(0), "measured", scope, now);
     }
@@ -5534,12 +5321,7 @@ fn recordCalendarAssertion(s: *Store, a: std.mem.Allocator, b: domain.Binding, l
             "ON CONFLICT(profile_id, actor_id, local_date) DO UPDATE SET statement = excluded.statement",
     );
     defer q.finalize();
-    try q.bindText(1, id);
-    try q.bindText(2, b.profile);
-    try q.bindText(3, b.actor);
-    try q.bindText(4, local_date);
-    try q.bindText(5, statement);
-    try q.bindText(6, try fmtTs(a, now));
+    try bindParams(q, .{ id, b.profile, b.actor, local_date, statement, try fmtTs(a, now) });
     _ = try q.step();
 }
 
@@ -5562,9 +5344,7 @@ pub fn reviewShow(s: *Store, a: std.mem.Allocator, b: domain.Binding, kind: []co
         "SELECT id, metrics_json, outcomes, coverage FROM reviews WHERE profile_id = ? AND kind = ? AND period = ?",
     );
     defer q.finalize();
-    try q.bindText(1, b.profile);
-    try q.bindText(2, kind);
-    try q.bindText(3, period);
+    try bindParams(q, .{ b.profile, kind, period });
     if (!try q.step()) return errors.fail(.not_found, "review {s} {s} not found", .{ kind, period });
     return .{
         .id = try dup(a, q.text(0)),
@@ -5602,13 +5382,7 @@ pub fn addOverride(s: *Store, a: std.mem.Allocator, b: domain.Binding, rule: []c
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
     );
     defer q.finalize();
-    try q.bindText(1, id);
-    try q.bindText(2, actor);
-    try q.bindText(3, date_text);
-    try q.bindText(4, rule);
-    try q.bindText(5, reason);
-    try q.bindText(6, b.actor);
-    try q.bindText(7, created_at);
+    try bindParams(q, .{ id, actor, date_text, rule, reason, b.actor, created_at });
     _ = try q.step();
     return .{ .id = id, .actor = actor, .rule = rule, .local_date = date_text, .reason = reason, .created_at = created_at };
 }
