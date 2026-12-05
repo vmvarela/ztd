@@ -385,11 +385,8 @@ pub fn capture(s: *Store, a: std.mem.Allocator, cmd: CaptureCmd, now: Timestamp)
     const scope = cmd.binding.scopes[0];
 
     var hash_req = std.Io.Writer.Allocating.init(a);
-    try writeCaptureRequest(&hash_req.writer, 2, cmd, cmd.source_id);
+    try writeCaptureRequest(&hash_req.writer, cmd, cmd.source_id);
     const hash = sha256hex(hash_req.written());
-    var legacy_req = std.Io.Writer.Allocating.init(a);
-    try writeCaptureRequest(&legacy_req.writer, 0, cmd, if (cmd.source_id.len == 0) "manual" else cmd.source_id);
-    const legacy_hash = sha256hex(legacy_req.written());
 
     try s.begin();
     errdefer s.rollback();
@@ -400,12 +397,7 @@ pub fn capture(s: *Store, a: std.mem.Allocator, cmd: CaptureCmd, now: Timestamp)
         try q.bindText(1, cmd.key);
         if (try q.step()) {
             const cap = try parseCaptureResult(a, q.text(1));
-            const legacy_source = if (cmd.source_id.len == 0)
-                std.mem.eql(u8, cap.source_id, "manual") or std.mem.eql(u8, cap.source_id, "MANUAL")
-            else
-                std.mem.eql(u8, cap.source_id, cmd.source_id);
-            if (!std.mem.eql(u8, q.text(0), &hash) and
-                !(std.mem.eql(u8, q.text(0), &legacy_hash) and legacy_source))
+            if (!std.mem.eql(u8, q.text(0), &hash))
                 return errors.fail(.idempotency_conflict, "idempotency key \"{s}\" was already used with a different payload", .{cmd.key});
             try s.commit();
             return cap;
@@ -657,26 +649,6 @@ pub fn lookupIdemStmt(
     return try dup(a, stmt.text(1));
 }
 
-/// Looks a stored result up under a key whose hash was not part of the key.
-/// A mismatch means a different request, so it returns null instead of failing;
-/// callers treat that as "no replay" and continue with the write.
-fn lookupLegacyIdem(
-    s: *Store,
-    a: std.mem.Allocator,
-    command: []const u8,
-    key: []const u8,
-    hash: *const [64]u8,
-) !?[]const u8 {
-    var stmt = try s.db.prepare(
-        "SELECT request_hash, result_json FROM idempotency_records WHERE command = ? AND idempotency_key = ?",
-    );
-    defer stmt.finalize();
-    try stmt.bindText(1, command);
-    try stmt.bindText(2, key);
-    if (try stmt.step() and std.mem.eql(u8, stmt.text(0), hash)) return try dup(a, stmt.text(1));
-    return null;
-}
-
 pub fn writeIdem(
     s: *Store,
     a: std.mem.Allocator,
@@ -701,15 +673,9 @@ pub fn writeIdem(
     _ = try stmt.step();
 }
 
-fn writeCaptureRequest(w: *std.Io.Writer, version: i64, cmd: CaptureCmd, source: []const u8) !void {
-    if (version == 0) {
-        var o = try jsonw.Obj.init(w);
-        try writeCaptureFields(&o, cmd, source);
-        try o.end();
-        return;
-    }
+fn writeCaptureRequest(w: *std.Io.Writer, cmd: CaptureCmd, source: []const u8) !void {
     var o = try jsonw.Obj.init(w);
-    try o.int("Version", version);
+    try o.int("Version", 2);
     var inner = try o.obj("Cmd");
     try writeCaptureFields(&inner, cmd, source);
     try inner.end();
@@ -1446,33 +1412,6 @@ test "capture writes one pending row and replays idempotently" {
     const again = try capture(&s, a, .{ .binding = b, .key = "k1", .text = "hello" }, 1_700_000_000);
     try std.testing.expectEqualStrings(cap.id, again.id);
     try std.testing.expectError(error.Ztd, capture(&s, a, .{ .binding = b, .key = "k1", .text = "other" }, 1_700_000_000));
-    try std.testing.expectEqual(errors.Family.idempotency_conflict, errors.getFamily());
-}
-
-test "capture pre-split replay keeps source identity" {
-    var s = try Store.open(":memory:");
-    defer s.close();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    _ = try applyConfig(&s, a, &.{.{ .id = "personal", .kind = "personal" }}, &.{
-        .{ .id = "personal", .kind = "personal", .actor = "tester", .scopes = &.{"personal"} },
-    }, 1_700_000_000);
-    const b = domain.Binding{ .profile = "personal", .actor = "tester", .scopes = &.{"personal"} };
-    const cmd = CaptureCmd{ .binding = b, .key = "legacy", .text = "hello" };
-    const original = try capture(&s, a, cmd, 1_700_000_000);
-    var request = std.Io.Writer.Allocating.init(a);
-    try writeCaptureRequest(&request.writer, 0, cmd, "manual");
-    const legacy_hash = sha256hex(request.written());
-    var update = try s.db.prepare("UPDATE idempotency_records SET request_hash = ? WHERE command = 'capture' AND idempotency_key = 'legacy'");
-    defer update.finalize();
-    try update.bindText(1, &legacy_hash);
-    _ = try update.step();
-    const replay = try capture(&s, a, cmd, 1_700_000_000);
-    try std.testing.expectEqualStrings(original.id, replay.id);
-    var explicit = cmd;
-    explicit.source_id = "manual";
-    try std.testing.expectError(error.Ztd, capture(&s, a, explicit, 1_700_000_000));
     try std.testing.expectEqual(errors.Family.idempotency_conflict, errors.getFamily());
 }
 
@@ -3236,8 +3175,6 @@ fn putDocumentInTransaction(s: *Store, a: std.mem.Allocator, cmd: DocumentCmd, n
     const keyed = cmd.expected != 0 or cmd.draft_only;
     if (keyed) {
         if (try lookupIdemStmt(s, a, "doc put", key, &hash)) |stored| return docFromStored(a, stored);
-        const legacy_key = try std.fmt.allocPrint(a, "{s}|{s}|{s}|{d}", .{ scope, cmd.kind, cmd.slug, cmd.expected });
-        if (try lookupLegacyIdem(s, a, "doc put", legacy_key, &hash)) |stored| return docFromStored(a, stored);
     }
     try requireScopeDeclared(s, scope);
 
@@ -4183,20 +4120,6 @@ fn alreadyCaptured(s: *Store, scope: []const u8, source: []const u8, external_id
     return try q.step();
 }
 
-fn legacyCaptureMatches(s: *Store, scope: []const u8, source: []const u8, id: []const u8, revision: []const u8, text: []const u8) !bool {
-    var q = try s.db.prepare(
-        "SELECT content_hash FROM captures WHERE scope_id = ? AND source_id = ? AND external_id = ? AND external_revision = ?",
-    );
-    defer q.finalize();
-    try q.bindText(1, scope);
-    try q.bindText(2, source);
-    try q.bindText(3, id);
-    try q.bindText(4, revision);
-    if (!try q.step()) return false;
-    const hash = sha256hex(text);
-    return std.mem.eql(u8, q.text(0), &hash);
-}
-
 /// Walks a directory source and records one observed review. The cursor only
 /// moves when the window is complete: every root resolved and listed, no read
 /// failures, nothing truncated. A suspicious path (a symlink leaving its root)
@@ -4290,8 +4213,7 @@ pub fn scanDirectory(s: *Store, a: std.mem.Allocator, io: std.Io, b: domain.Bind
             // a tree larger than the cap drains across scans instead of
             // re-reading the same head forever.
             if (try alreadyCaptured(s, src.scope, src.id, real, revision)) continue;
-            const legacy_revision = try std.fmt.allocPrint(a, "{d}:{d}", .{ seconds, st.size });
-            if (items.items.len >= 500 and !try alreadyCaptured(s, src.scope, src.id, real, legacy_revision)) {
+            if (items.items.len >= 500) {
                 truncated = true;
                 continue;
             }
@@ -4314,11 +4236,6 @@ pub fn scanDirectory(s: *Store, a: std.mem.Allocator, io: std.Io, b: domain.Bind
                 }
             }
             if (trimmed(tail).len == 0) continue;
-            if (try legacyCaptureMatches(s, src.scope, src.id, real, legacy_revision, tail)) continue;
-            if (items.items.len >= 500) {
-                truncated = true;
-                continue;
-            }
             const uri = try std.fmt.allocPrint(a, "file://{s}", .{real});
             var metadata: ?[]const u8 = null;
             if (st.size > 64 * 1024) {
