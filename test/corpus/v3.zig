@@ -926,71 +926,12 @@ fn exportV2(t: *T) !void {
     if (got != want_captures) return t.fail("restore counted {d} captures, want {d}", .{ got, want_captures });
     if (rt.get("links") == null) return t.fail("restore report lacks links", .{});
 
-    // A version 1 export: same tables minus links, plus knowledge_records.
-    var v1_tables = std.json.ObjectMap.empty;
-    var it = tables.iterator();
-    while (it.next()) |entry| {
-        if (std.mem.eql(u8, entry.key_ptr.*, "links")) continue;
-        try v1_tables.put(t.a, entry.key_ptr.*, entry.value_ptr.*);
-    }
-    const legacy = try std.json.parseFromSlice(std.json.Value, t.a,
-        \\[
-        \\ {"id":"K-20240110-002","scope_id":"personal","kind":"fact","text":"Legacy successor\nLonger explanation","state":"current","review_state":"verified","source_refs":"[\"external-ref\"]","valid_from":"2024-01-09","reviewed_at":"2024-01-11T00:00:00Z","supersedes_id":"K-20240110-001","revision":2,"created_at":"2024-01-10T00:00:00Z"},
-        \\ {"id":"K-20240110-001","scope_id":"personal","kind":"fact","text":"Legacy predecessor","state":"superseded","review_state":"draft","source_refs":"[]","valid_from":null,"reviewed_at":null,"supersedes_id":null,"revision":1,"created_at":"2024-01-10T00:00:00Z"}
-        \\]
-    , .{});
-    try v1_tables.put(t.a, "knowledge_records", .{ .object = std.json.ObjectMap.empty });
-    var v1_body = std.json.ObjectMap.empty;
-    try v1_body.put(t.a, "format", .{ .string = "ztd-export" });
-    try v1_body.put(t.a, "version", .{ .integer = 1 });
-    try v1_body.put(t.a, "tables", .{ .object = v1_tables });
-    var v1_restore = try t.newRunner();
-    errdefer v1_restore.deinit();
+    // Version 1 exports are no longer accepted, even with a complete body.
+    var v1_exp = exp;
+    try v1_exp.put(t.a, "version", .{ .integer = 1 });
+    const v1_path = try r.write("export_v1.json", try std.json.Stringify.valueAlloc(t.a, std.json.Value{ .object = v1_exp }, .{}));
+    _ = try v3Fail(t, try restore.run(&.{ "restore", "--from", v1_path }), "unsupported_format");
 
-    // Both shape and row errors must leave the target empty for a valid retry.
-    const bad_table = try r.write("invalid_legacy_table.json", try std.json.Stringify.valueAlloc(t.a, std.json.Value{ .object = v1_body }, .{}));
-    _ = try v3Fail(t, try v1_restore.run(&.{ "restore", "--from", bad_table }), "unsupported_format");
-    const legacy_rows = legacy.value.array.items;
-    v1_body.getPtr("tables").?.object.getPtr("knowledge_records").?.* = legacy.value;
-    const invalid_fields = [_]struct { key: []const u8, value: std.json.Value }{
-        .{ .key = "created_at", .value = .{ .integer = 7 } },
-        .{ .key = "created_at", .value = .{ .string = "" } },
-        .{ .key = "reviewed_at", .value = .{ .string = "not-a-timestamp" } },
-        .{ .key = "revision", .value = .{ .string = "3" } },
-    };
-    for (invalid_fields) |bad| {
-        const field = legacy_rows[1].object.getPtr(bad.key).?;
-        const saved = field.*;
-        field.* = bad.value;
-        const bad_row = try r.write("invalid_legacy_row.json", try std.json.Stringify.valueAlloc(t.a, std.json.Value{ .object = v1_body }, .{}));
-        _ = try v3Fail(t, try v1_restore.run(&.{ "restore", "--from", bad_row }), "unsupported_format");
-        field.* = saved;
-    }
-
-    const v1_path = try r.write("export_v1.json", try std.json.Stringify.valueAlloc(t.a, std.json.Value{ .object = v1_body }, .{}));
-    const v1_data = try v3Data(t, try v3OK(t, try v1_restore.run(&.{ "restore", "--from", v1_path })));
-    const v1_tables_out = try v3Obj(t, v1_data, "tables");
-    const v1_got = try v3Num(t, v1_tables_out, "captures");
-    if (v1_got != want_captures) return t.fail("v1 restore counted {d} captures, want {d}", .{ v1_got, want_captures });
-    const migrated = try v3Num(t, v1_tables_out, "documents");
-    if (migrated != 3) return t.fail("v1 restore counted {d} documents, want 3", .{migrated});
-    const hits = try v3DataArr(t, try v3OK(t, try v1_restore.run(&.{ "doc", "search", "--query", "successor", "--kind", "knowledge" })));
-    if (hits.items.len != 1 or hits.items[0] != .object) return t.fail("legacy successor missing from FTS", .{});
-    const doc = try v3Obj(t, hits.items[0].object, "document");
-    const want = [_][2][]const u8{
-        .{ "id", "K-20240110-002" },
-        .{ "title", "Legacy successor" },
-        .{ "status", "verified" },
-        .{ "created_at", "2024-01-10T00:00:00Z" },
-        .{ "updated_at", "2024-01-11T00:00:00Z" },
-        .{ "supersedes_id", "K-20240110-001" },
-    };
-    for (want) |pair| {
-        const actual = try v3Str(t, doc, pair[0]);
-        if (!std.mem.eql(u8, actual, pair[1])) return t.fail("legacy {s}: got {s}, want {s}", .{ pair[0], actual, pair[1] });
-    }
-
-    T.done(&v1_restore);
     T.done(&restore);
     T.done(&r);
 }

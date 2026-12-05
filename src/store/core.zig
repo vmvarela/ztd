@@ -4915,30 +4915,6 @@ fn knownTable(name: []const u8) bool {
     return false;
 }
 
-fn validateLegacyKnowledgeRow(row: std.json.Value) !void {
-    if (row != .object) return errors.fail(.unsupported_format, "invalid knowledge_records row", .{});
-    const obj = row.object;
-    const required_strings = [_][]const u8{ "id", "scope_id", "kind", "text", "state", "review_state", "source_refs", "created_at" };
-    for (required_strings) |name| {
-        const v = obj.get(name) orelse return errors.fail(.unsupported_format, "knowledge_records row is missing {s}", .{name});
-        if (v != .string) return errors.fail(.unsupported_format, "knowledge_records {s} is not a string", .{name});
-    }
-    for ([_][]const u8{ "valid_from", "reviewed_at", "supersedes_id" }) |name| {
-        const v = obj.get(name) orelse continue;
-        if (v != .null and v != .string) return errors.fail(.unsupported_format, "knowledge_records {s} is not a string", .{name});
-    }
-    const rev = obj.get("revision") orelse return errors.fail(.unsupported_format, "knowledge_records row is missing revision", .{});
-    if (rev != .integer) return errors.fail(.unsupported_format, "knowledge_records revision is not an integer", .{});
-    // The document reader parses these columns on every read, so a row that
-    // stores anything else would restore successfully and then fail forever.
-    for ([_][]const u8{ "created_at", "reviewed_at" }) |name| {
-        const v = obj.get(name) orelse continue;
-        if (v != .string) continue;
-        _ = timeutil.parseTime(v.string) catch
-            return errors.fail(.unsupported_format, "knowledge_records {s} is not an RFC3339 timestamp", .{name});
-    }
-}
-
 pub fn restoreFrom(s: *Store, a: std.mem.Allocator, io: std.Io, from: []const u8) ![]const TableCount {
     if (trimmed(from).len == 0) return errors.invalid("restore source is required", .{});
     const raw = std.Io.Dir.cwd().readFileAlloc(io, from, a, .limited(1 << 31)) catch |e|
@@ -4951,7 +4927,7 @@ pub fn restoreFrom(s: *Store, a: std.mem.Allocator, io: std.Io, from: []const u8
     }
     const format = jsonw.strField(doc, "format") orelse "";
     const version = jsonw.intField(doc, "version") orelse 0;
-    if (!std.mem.eql(u8, format, "ztd-export") or (version != 1 and version != 2)) {
+    if (!std.mem.eql(u8, format, "ztd-export") or version != 2) {
         return errors.fail(
             .unsupported_format,
             "unsupported export format \"{s}\" version {d} (want ztd-export version 2)",
@@ -4961,23 +4937,14 @@ pub fn restoreFrom(s: *Store, a: std.mem.Allocator, io: std.Io, from: []const u8
     const empty_tables = std.json.ObjectMap.init(a, &.{}, &.{}) catch return errors.fail(.io_error, "out of memory", .{});
     const tables_val = jsonw.field(doc, "tables") orelse std.json.Value{ .object = empty_tables };
     const tables_obj = if (tables_val == .object) tables_val.object else empty_tables;
-    // A version 1 export predates the knowledge consolidation: it carries
-    // knowledge_records and has no links table. Both are accepted and mapped.
-    const legacy = version == 1;
-    const legacy_rows = if (legacy) tables_obj.get("knowledge_records") orelse
-        return errors.fail(.unsupported_format, "export is missing table knowledge_records", .{}) else null;
-    if (legacy_rows) |rows| {
-        if (rows != .array) return errors.fail(.unsupported_format, "table knowledge_records is not an array", .{});
-    }
     for (canonical_tables) |def| {
-        if (legacy and std.mem.eql(u8, def.name, "links")) continue;
         if (!tables_obj.contains(def.name)) {
             return errors.fail(.unsupported_format, "export is missing table {s}", .{def.name});
         }
     }
     var kit = tables_obj.iterator();
     while (kit.next()) |entry| {
-        const known = knownTable(entry.key_ptr.*) or (legacy and std.mem.eql(u8, entry.key_ptr.*, "knowledge_records"));
+        const known = knownTable(entry.key_ptr.*);
         if (!known) {
             return errors.fail(.unsupported_format, "export contains unknown table {s}", .{entry.key_ptr.*});
         }
@@ -5007,24 +4974,6 @@ pub fn restoreFrom(s: *Store, a: std.mem.Allocator, io: std.Io, from: []const u8
             }
         }
         try counts.append(a, .{ .name = def.name, .count = n });
-    }
-    if (legacy_rows) |rows| {
-        for (rows.array.items) |row| {
-            try validateLegacyKnowledgeRow(row);
-            const knowledge = std.json.parseFromValueLeaky(store.LegacyKnowledgeRow, a, row, .{}) catch
-                return errors.fail(.unsupported_format, "invalid knowledge_records row", .{});
-            const kind_ok = std.mem.eql(u8, knowledge.kind, "fact") or std.mem.eql(u8, knowledge.kind, "decision") or
-                std.mem.eql(u8, knowledge.kind, "constraint") or std.mem.eql(u8, knowledge.kind, "procedure") or std.mem.eql(u8, knowledge.kind, "reference");
-            if (!kind_ok or knowledge.id.len == 0 or knowledge.scope_id.len == 0 or knowledge.revision <= 0 or
-                (!std.mem.eql(u8, knowledge.state, "current") and !std.mem.eql(u8, knowledge.state, "superseded")) or
-                (!std.mem.eql(u8, knowledge.review_state, "draft") and !std.mem.eql(u8, knowledge.review_state, "verified")))
-                return errors.fail(.unsupported_format, "invalid knowledge_records row", .{});
-            store.insertKnowledgeDocument(s, knowledge) catch
-                return errors.fail(.unsupported_format, "cannot restore knowledge_records row", .{});
-        }
-        for (counts.items) |*count| {
-            if (std.mem.eql(u8, count.name, "documents")) count.count += @intCast(rows.array.items.len);
-        }
     }
     const report = try runCheck(s, a, null);
     if (!report.ok) {
