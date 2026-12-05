@@ -34,6 +34,7 @@ const tests = [_]Test{
     .{ .name = "TestPrepareFullAndReviewFull", .func = cli_tests.testPrepareFullAndReviewFull },
     .{ .name = "TestProcessReplayKeepsFields", .func = cli_tests.testProcessReplayKeepsFields },
     .{ .name = "TestExportNoReplace", .func = cli_tests.testExportNoReplace },
+    .{ .name = "TestBindingHintScopes", .func = cli_tests.testBindingHintScopes },
     .{ .name = "TestScopedPlanAndTrace", .func = cli_tests.testScopedPlanAndTrace },
 };
 

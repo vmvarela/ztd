@@ -114,6 +114,31 @@ pub fn testExportNoReplace(ctx: *Ctx) anyerror!void {
     _ = try ctx.wantOK(try ctx.run(db, &.{"check"}), "check");
 }
 
+/// A valid `.ztd.json` narrows the binding without dangling after
+/// `resolveScopes` returns. No golden covers binding hints.
+pub fn testBindingHintScopes(ctx: *Ctx) anyerror!void {
+    const db = try ctx.tempDb();
+    _ = try ctx.wantOK(try ctx.run(db, &.{ "init", "--non-interactive", "--scope", "id=personal,kind=personal" }), "init");
+
+    const cwd = try ctx.tempDir("-hint");
+    const hint = try std.fmt.allocPrint(ctx.arena, "{s}/.ztd.json", .{cwd});
+    try ctx.writeFile(hint, "{\"context\":\"personal\",\"project\":\"p1\"}\n");
+
+    const status = try ctx.wantOK(try ctx.runAt(cwd, db, &.{"status"}), "status");
+    const effective = harness.jarr(status, "effective_scopes") orelse
+        return ctx.fatal("status has no effective_scopes: {s}", .{try compact(ctx, status)});
+    if (effective.len != 1 or effective[0] != .string or !std.mem.eql(u8, effective[0].string, "personal"))
+        return ctx.fatal("effective_scopes = {s}, want [personal]", .{try compact(ctx, status)});
+
+    const cap = try ctx.wantOK(try ctx.runAt(cwd, db, &.{ "capture", "--key", "hint-1", "renew passport" }), "capture");
+    const cap_id = harness.jstr(cap, "id") orelse return ctx.fatal("capture has no id: {s}", .{try compact(ctx, cap)});
+    if (!harness.isId(cap_id, "C-")) return ctx.fatal("capture id = {s}, want C-…", .{cap_id});
+
+    const next = try ctx.wantOK(try ctx.runAt(cwd, db, &.{ "inbox", "next" }), "inbox next");
+    if (!std.mem.eql(u8, harness.jstr(next, "id") orelse "", cap_id))
+        return ctx.fatal("inbox next = {s}, want capture {s}", .{ try compact(ctx, next), cap_id });
+}
+
 fn makeItem(ctx: *Ctx, db: []const u8, scope: []const u8, key: []const u8) ![]const u8 {
     const cap = try ctx.wantOK(try ctx.run(db, &.{ "capture", "--scope", scope, "--key", key, key }), "capture");
     const cap_id = harness.jstr(cap, "id") orelse return ctx.fatal("capture has no id", .{});

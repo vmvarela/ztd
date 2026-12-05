@@ -500,7 +500,12 @@ fn resolveScopes(
         const parsed = std.json.parseFromSlice(std.json.Value, c.arena, hint.json, .{}) catch null;
         if (parsed) |p| {
             if (hintScope(p.value, declared)) |id| {
-                if (covers(owned, id)) return &.{try c.arena.dupe(u8, id)};
+                if (covers(owned, id)) {
+                    // A stack literal would dangle after this frame returns.
+                    const one = try c.arena.alloc([]const u8, 1);
+                    one[0] = try c.arena.dupe(u8, id);
+                    return one;
+                }
             }
         }
     }

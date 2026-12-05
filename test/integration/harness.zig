@@ -178,10 +178,25 @@ pub const Ctx = struct {
         return self.runIn(home, tmp, db, args);
     }
 
+    /// `run` with a fixed working directory, for `.ztd.json` binding hints.
+    pub fn runAt(self: *Ctx, cwd: []const u8, db: []const u8, args: []const []const u8) !Res {
+        const home = try self.tempDir("-home");
+        const tmp = try self.tempDir("-tmp");
+        return self.runInCwd(home, tmp, db, args, cwd);
+    }
+
     pub fn runIn(self: *Ctx, home: []const u8, tmp: []const u8, db: []const u8, args: []const []const u8) !Res {
+        return self.runInCwd(home, tmp, db, args, null);
+    }
+
+    fn runInCwd(self: *Ctx, home: []const u8, tmp: []const u8, db: []const u8, args: []const []const u8, cwd: ?[]const u8) !Res {
         const env = try self.childEnv(home, tmp);
         const argv = try self.arena.alloc([]const u8, args.len + 4);
-        argv[0] = self.bin;
+        // A relative binary path dies once the child changes directory.
+        argv[0] = if (cwd != null)
+            try Io.Dir.cwd().realPathFileAlloc(self.io, self.bin, self.arena)
+        else
+            self.bin;
         argv[1] = "--json";
         argv[2] = "--db";
         argv[3] = db;
@@ -190,6 +205,7 @@ pub const Ctx = struct {
         const result = std.process.run(self.arena, self.io, .{
             .argv = argv,
             .environ_map = &env,
+            .cwd = if (cwd) |p| .{ .path = p } else .inherit,
         }) catch |e|
             return self.fatal("run {s}: {s}", .{ fmtArgs(self.arena, argv), @errorName(e) });
 
