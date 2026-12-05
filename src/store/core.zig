@@ -35,6 +35,12 @@ pub fn dupOpt(a: std.mem.Allocator, s: ?[]const u8) !?[]const u8 {
     return try dup(a, v);
 }
 
+/// Parses one of our own stored result documents back into its domain type.
+fn parseStored(comptime T: type, a: std.mem.Allocator, v: std.json.Value) !T {
+    return std.json.parseFromValueLeaky(T, a, v, .{ .ignore_unknown_fields = true }) catch
+        return errors.invalid("stored result is not valid JSON", .{});
+}
+
 pub fn fmtTs(a: std.mem.Allocator, ts: Timestamp) ![]const u8 {
     const buf = a.alloc(u8, 20) catch return errors.fail(.io_error, "out of memory", .{});
     return timeutil.fmtTime(ts, buf[0..20]);
@@ -1428,15 +1434,7 @@ fn scanGoal(a: std.mem.Allocator, stmt: sqlite.Statement) !domain.Goal {
 }
 
 fn goalFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Goal {
-    return .{
-        .id = try dup(a, jsonw.strField(v, "id") orelse ""),
-        .profile_id = try dup(a, jsonw.strField(v, "profile_id") orelse ""),
-        .kind = try dup(a, jsonw.strField(v, "kind") orelse ""),
-        .start_on = try dup(a, jsonw.strField(v, "start_on") orelse ""),
-        .end_on = try dupOpt(a, jsonw.strField(v, "end_on")),
-        .statement = try dup(a, jsonw.strField(v, "statement") orelse ""),
-        .status = try dup(a, jsonw.strField(v, "status") orelse ""),
-    };
+    return parseStored(domain.Goal, a, v);
 }
 
 pub fn setGoal(s: *Store, a: std.mem.Allocator, cmd_in: GoalCmd, now: Timestamp) !domain.Goal {
@@ -1631,27 +1629,7 @@ fn scanPlan(a: std.mem.Allocator, stmt: sqlite.Statement) !domain.Plan {
 }
 
 fn planFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Plan {
-    var items = std.ArrayList(domain.PlanItem).empty;
-    if (jsonw.arrField(v, "items")) |list| {
-        for (list) |it| {
-            try items.append(a, .{
-                .work_item_id = try dup(a, jsonw.strField(it, "work_item_id") orelse ""),
-                .role = try dup(a, jsonw.strField(it, "role") orelse ""),
-                .position = jsonw.intField(it, "position") orelse 0,
-            });
-        }
-    }
-    return .{
-        .id = try dup(a, jsonw.strField(v, "id") orelse ""),
-        .profile = try dup(a, jsonw.strField(v, "profile") orelse ""),
-        .kind = try dup(a, jsonw.strField(v, "kind") orelse ""),
-        .period = try dup(a, jsonw.strField(v, "period") orelse ""),
-        .status = try dup(a, jsonw.strField(v, "status") orelse ""),
-        .revision = jsonw.intField(v, "revision") orelse 0,
-        .items = items.items,
-        .created_at = try dup(a, jsonw.strField(v, "created_at") orelse ""),
-        .updated_at = try dup(a, jsonw.strField(v, "updated_at") orelse ""),
-    };
+    return parseStored(domain.Plan, a, v);
 }
 
 fn scanSource(a: std.mem.Allocator, stmt: sqlite.Statement) !domain.Source {
@@ -2124,15 +2102,7 @@ fn checkpointFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Checkpoi
 }
 
 fn focusFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.FocusSession {
-    return .{
-        .id = try dup(a, jsonw.strField(v, "id") orelse ""),
-        .profile = try dup(a, jsonw.strField(v, "profile") orelse ""),
-        .actor = try dup(a, jsonw.strField(v, "actor") orelse ""),
-        .work_item_id = try dup(a, jsonw.strField(v, "work_item_id") orelse ""),
-        .started_at = try dup(a, jsonw.strField(v, "started_at") orelse ""),
-        .ended_at = try dupOpt(a, jsonw.strField(v, "ended_at")),
-        .outcome = try dupOpt(a, jsonw.strField(v, "outcome")),
-    };
+    return parseStored(domain.FocusSession, a, v);
 }
 
 pub const FocusStartCmd = struct { binding: domain.Binding, key: []const u8, item: []const u8 };
@@ -3546,24 +3516,7 @@ fn sourceDeleteCommand(a: std.mem.Allocator, b: domain.Binding) ![64]u8 {
 }
 
 fn sourceFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Source {
-    return .{
-        .id = try dup(a, jsonw.strField(v, "id") orelse ""),
-        .name = try dup(a, jsonw.strField(v, "name") orelse ""),
-        .scope = try dup(a, jsonw.strField(v, "scope") orelse ""),
-        .kind = try dup(a, jsonw.strField(v, "kind") orelse ""),
-        .connector = try dup(a, jsonw.strField(v, "connector") orelse ""),
-        .provider = try dup(a, jsonw.strField(v, "provider") orelse ""),
-        .connection_ref = try dup(a, jsonw.strField(v, "connection_ref") orelse ""),
-        .non_secret_query = try dup(a, jsonw.strField(v, "non_secret_query") orelse ""),
-        .cadence = try dup(a, jsonw.strField(v, "cadence") orelse ""),
-        .auth_state = try dup(a, jsonw.strField(v, "auth_state") orelse "unknown"),
-        .coverage = try dup(a, jsonw.strField(v, "coverage") orelse "unknown"),
-        .cursor = try dup(a, jsonw.strField(v, "cursor") orelse ""),
-        .last_attempt_at = try dupOpt(a, jsonw.strField(v, "last_attempt_at")),
-        .last_success_at = try dupOpt(a, jsonw.strField(v, "last_success_at")),
-        .created_at = try dup(a, jsonw.strField(v, "created_at") orelse ""),
-        .updated_at = try dup(a, jsonw.strField(v, "updated_at") orelse ""),
-    };
+    return parseStored(domain.Source, a, v);
 }
 
 pub fn deleteSource(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: []const u8, key: []const u8, now: Timestamp) !domain.Source {
@@ -3702,22 +3655,6 @@ pub const SourceReviewResult = struct {
     review: domain.SourceReview,
     captures: []const domain.Capture,
 };
-
-fn writeSourceReviewResult(w: *std.Io.Writer, r: SourceReviewResult) !void {
-    var o = try jsonw.Obj.init(w);
-    // The CLI result is a Go map: sorted keys, and a nil slice becomes [].
-    var arr = try o.arr("captures");
-    for (r.captures) |cap| {
-        var item = try arr.obj();
-        try cap.write(&item);
-        try item.end();
-    }
-    try arr.end();
-    var rev = try o.obj("review");
-    try r.review.write(&rev);
-    try rev.end();
-    try o.end();
-}
 
 pub fn recordSourceReview(s: *Store, a: std.mem.Allocator, cmd: SourceReviewCmd, now: Timestamp) !SourceReviewResult {
     try validateSourceReviewCmd(cmd);

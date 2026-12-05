@@ -236,10 +236,6 @@ fn lessFinding(_: void, a: Finding, b: Finding) bool {
     return false;
 }
 
-fn emptyField(f: []const u8) []const u8 {
-    return if (std.mem.eql(u8, f, "title")) "title is empty" else "body is empty";
-}
-
 fn lintScope(a: std.mem.Allocator, scope: []const u8, docs: []const domain.Document) ![]Finding {
     const links = try ScopeLinks.init(a, docs);
     var findings: std.ArrayList(Finding) = .empty;

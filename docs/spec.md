@@ -114,7 +114,7 @@ src/trace logic    provenance read model (in store/core.zig)
 src/metrics logic  SQL-derived review measurement (in store/core.zig)
 src/timeutil.zig   local dates, timezones, ISO weeks, cadence math
 src/errors.zig     error families and the CLI envelope
-src/json.zig       Go-compatible JSON writer and readers
+src/json.zig       canonical JSON writer and readers
 ```
 
 Dependency direction: `main → cli → store/core → domain`, `store/core → store/store → sqlite`. There is no interface layer: the CLI and the MCP server call the same functions, and validation lives with the use case that owns it. The Markdown importer is not part of this binary; it runs from the `v2-go-final` Go build.
@@ -360,7 +360,7 @@ Integrations: OpenCode skills (`ztd`, `ztd-collect`, `ztd-do`, `ztd-knowledge`, 
 - `waiting` requires `waiting_on`; `archived` requires `closed_at` + `resolution`.
 - `deferred` capture requires `review_after`.
 - Optimistic concurrency via `revision` / `--expected N`.
-- Idempotency via `(command, idempotency_key, request_hash)`; replay returns the stored result. **`request_hash` is byte-identical to v2:** `sha256` over Go-style canonical JSON of the request struct (fields in declaration order, HTML-escaping of `<`, `>`, `&`). Zig implements a canonical marshaller for hashed payloads so a retry issued after cutover with a pre-cutover key still replays instead of erroring on `storedHash != hash`. Where v2 already keeps a legacy hash path (`captureHashVersion` / `legacyHash` for captures), v3 preserves it. The corpus pins a pre-cutover idempotency row and asserts replay; DB diffs normalize `request_hash` only when the canonical bytes are proven equal.
+- Idempotency via `(command, idempotency_key, request_hash)`; replay returns the stored result. `request_hash` is `sha256` over canonical JSON of the request struct (fixed field order, HTML-escaping of `<`, `>`, `&`); the canonical marshaller keeps hashes stable across releases. Hashes written by the pre-cutover Go binary are not honored.
 - Append-only `history_events` for every mutation.
 - Scope enforcement on every read/write; a scoped agent cannot cross scopes.
 
@@ -403,7 +403,7 @@ One rewrite, one cutover. No dual-write, no incremental parity gates. The golden
 - a concurrent CLI+MCP writer case (busy timeout, no lost update);
 - timezone/DST and ISO-week boundaries.
 
-Diffs normalize generated IDs, timestamps and ordering. **Legacy import parity is modulo 0010:** Go writes `knowledge_records`, Zig writes `documents`, so the diff tool maps `knowledge_records` rows to their `kr/<id>` document equivalents before comparing; a raw table diff is not the goal.
+Diffs normalize generated IDs, timestamps and ordering. The golden corpus compares JSON semantically (extra keys ignored), so field order is free; renaming or removing a documented key is a contract change.
 
 Schema compatibility: existing `~/.ztd/ztd.db` opens unchanged up to 0007; 0008+ apply forward only at cutover. Export/restore is versioned (§5); snapshot is a raw copy. The consolidation migration (0010) must preserve every `knowledge_records` row in `documents` and keep `documents_fts` consistent; `migrate verify` and `check` gate it.
 

@@ -1,7 +1,7 @@
 //! Domain values shared by the CLI and the store, plus their JSON form.
 //!
-//! Field order and omitempty behaviour mirror the Go structs exactly: the
-//! golden corpus compares compacted JSON text, so a reordered field is a diff.
+//! Optional fields are omitted when unset; the golden corpus compares JSON
+//! semantically, so field order does not matter.
 
 const std = @import("std");
 const json = @import("json.zig");
