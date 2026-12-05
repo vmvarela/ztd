@@ -122,10 +122,6 @@ pub const Statement = struct {
         _ = c.sqlite3_finalize(self.stmt);
     }
 
-    pub fn reset(self: Statement) void {
-        _ = c.sqlite3_reset(self.stmt);
-    }
-
     pub fn bindText(self: Statement, idx: c_int, value: []const u8) errors.Ztd!void {
         // SQLITE_STATIC: callers keep the bytes alive until the statement is
         // finalized, which is always within the same scope.

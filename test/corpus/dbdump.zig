@@ -48,6 +48,21 @@ fn exec(db: *c.sqlite3, sql: [*:0]const u8) !void {
     }
 }
 
+/// Runs one statement against a corpus database, e.g. to stage the state an
+/// older release left behind before the next command sees it.
+pub fn execSql(db_path: []const u8, sql: []const u8, a: std.mem.Allocator) !void {
+    const path = try a.dupeSentinel(u8, db_path, 0);
+    defer a.free(path);
+    const sql_z = try a.dupeSentinel(u8, sql, 0);
+    defer a.free(sql_z);
+    var db: ?*c.sqlite3 = null;
+    defer if (db) |handle| {
+        _ = c.sqlite3_close(handle);
+    };
+    if (c.sqlite3_open_v2(path, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK) return error.Sqlite;
+    try exec(db.?, sql_z.ptr);
+}
+
 /// Check fixed corpus values before legacy normalization masks them.
 pub fn checkJourney(a: std.mem.Allocator, db_path: []const u8) !void {
     const path = try a.dupeSentinel(u8, db_path, 0);

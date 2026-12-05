@@ -1,16 +1,15 @@
 //! Minimal streaming JSON writer plus readers for `std.json.Value`.
 //!
-//! Zig has reflection, but no struct tags to mirror Go's `json:"name"`, so the
-//! CLI emits objects field by field. Field order follows the Go structs: the
-//! corpus compares normalized bytes, and a reader of the CLI sees the same shape.
+//! Zig has no struct tags to rename a JSON key, so the CLI emits objects
+//! field by field. The corpus compares JSON semantically, not byte text.
 
 const std = @import("std");
 const Io = std.Io;
 
 /// Escapes a string exactly like Go's encoding/json with the default
 /// HTML escaping: control chars, quote, backslash, `<`, `>`, `&` and the
-/// U+2028/U+2029 separators. Invalid UTF-8 becomes U+FFFD. Byte parity here
-/// also keeps request hashes identical to the Go binary's.
+/// U+2028/U+2029 separators. Invalid UTF-8 becomes U+FFFD. Canonical escaping
+/// keeps the request hashes stable across versions.
 pub fn writeString(w: *Io.Writer, s: []const u8) !void {
     try w.writeByte('"');
     var i: usize = 0;

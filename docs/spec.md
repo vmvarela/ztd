@@ -114,7 +114,7 @@ src/trace logic    provenance read model (in store/core.zig)
 src/metrics logic  SQL-derived review measurement (in store/core.zig)
 src/timeutil.zig   local dates, timezones, ISO weeks, cadence math
 src/errors.zig     error families and the CLI envelope
-src/json.zig       Go-compatible JSON writer and readers
+src/json.zig       canonical JSON writer and readers
 ```
 
 Dependency direction: `main → cli → store/core → domain`, `store/core → store/store → sqlite`. There is no interface layer: the CLI and the MCP server call the same functions, and validation lives with the use case that owns it. The Markdown importer is not part of this binary; it runs from the `v2-go-final` Go build.
@@ -260,7 +260,7 @@ ALTER TABLE captures ADD COLUMN body_ref TEXT;
 
 `original_text` may be a bounded excerpt; `body_ref` points at the origin. `MaxSourceItemBytes` stays 64 KiB; `MaxSourceBatchItems` stays 500.
 
-**Export format (breaking, versioned).** The canonical table list changes: `knowledge_records` leaves, `links` enters, and the new `documents`/`captures`/`sources` columns flow through automatically. `ztd export` writes `format: "ztd-export", version: 2`. `restore` accepts version 1 by routing `knowledge_records` rows through the 0010 mapping and rejecting duplicate `kr/<id>` slugs before writing; it rejects version 2 on a v2 binary with a clear message. **v1 table-presence exception:** v2's restore rejects any missing canonical table and any unknown table. For `version: 1` only, `links` may be absent (defaults empty) and `knowledge_records` is accepted and routed through the 0010 mapping; every other table keeps the strict both-ways check. `snapshot` is a raw SQLite copy and is unaffected. A v2 binary cannot restore a v3 export; that is expected and documented.
+**Export format (breaking, versioned).** The canonical table list changes: `knowledge_records` leaves, `links` enters, and the new `documents`/`captures`/`sources` columns flow through automatically. `ztd export` writes `format: "ztd-export", version: 2`. `restore` accepts only that format and version; a `version: 1` export is rejected with `unsupported_format` (older databases still migrate through the normal schema chain). Restore rejects any missing canonical table and any unknown table, checking every table both ways. `snapshot` is a raw SQLite copy and is unaffected. A v2 binary cannot restore a v3 export; that is expected and documented.
 
 ### Knowledge store decision (confirmed)
 
@@ -360,7 +360,7 @@ Integrations: OpenCode skills (`ztd`, `ztd-collect`, `ztd-do`, `ztd-knowledge`, 
 - `waiting` requires `waiting_on`; `archived` requires `closed_at` + `resolution`.
 - `deferred` capture requires `review_after`.
 - Optimistic concurrency via `revision` / `--expected N`.
-- Idempotency via `(command, idempotency_key, request_hash)`; replay returns the stored result. **`request_hash` is byte-identical to v2:** `sha256` over Go-style canonical JSON of the request struct (fields in declaration order, HTML-escaping of `<`, `>`, `&`). Zig implements a canonical marshaller for hashed payloads so a retry issued after cutover with a pre-cutover key still replays instead of erroring on `storedHash != hash`. Where v2 already keeps a legacy hash path (`captureHashVersion` / `legacyHash` for captures), v3 preserves it. The corpus pins a pre-cutover idempotency row and asserts replay; DB diffs normalize `request_hash` only when the canonical bytes are proven equal.
+- Idempotency via `(command, idempotency_key, request_hash)`; replay returns the stored result. `request_hash` is `sha256` over canonical JSON of the request struct (fixed field order, HTML-escaping of `<`, `>`, `&`); the canonical marshaller keeps hashes byte-identical to the Go default path, so a pre-cutover row with a matching hash still replays; the v2 legacy hash paths (`captureHashVersion`, pre-split manual captures, legacy doc-put keys) are not honored.
 - Append-only `history_events` for every mutation.
 - Scope enforcement on every read/write; a scoped agent cannot cross scopes.
 
@@ -398,12 +398,12 @@ One rewrite, one cutover. No dual-write, no incremental parity gates. The golden
 - MCP tools and 8 prompts: handshake/version negotiation, notifications, cancellation, unknown method, error results. Tool count is pinned by exposure config: 17 default (`delete_source` opt-in behind `--allow-delete-source`), 18 registered, +`trace` = 19; the Stage-0 baseline and corpus state which config they measure;
 - full journeys: capture→process→plan→focus→review; knowledge draft→verify→supersede; source reported batch→review→capture; legacy import including quarantine cases; **directory connector** (clean complete window → trusted cursor advances; read error → cursor unchanged; symlink escaping root rejected);
 - a **pre-cutover idempotency row** replayed after cutover (byte-identical `request_hash`, §7);
-- export/restore roundtrip (v1→v3 and v3→v3) and snapshot/restore;
+- export/restore roundtrip (v3→v3) and snapshot/restore;
 - migrations 0001–0012 on a fresh DB and on a v2 DB with source reviews and knowledge rows;
 - a concurrent CLI+MCP writer case (busy timeout, no lost update);
 - timezone/DST and ISO-week boundaries.
 
-Diffs normalize generated IDs, timestamps and ordering. **Legacy import parity is modulo 0010:** Go writes `knowledge_records`, Zig writes `documents`, so the diff tool maps `knowledge_records` rows to their `kr/<id>` document equivalents before comparing; a raw table diff is not the goal.
+Diffs normalize generated IDs, timestamps and ordering. The golden corpus compares JSON semantically (extra keys ignored), so field order is free; renaming or removing a documented key is a contract change.
 
 Schema compatibility: existing `~/.ztd/ztd.db` opens unchanged up to 0007; 0008+ apply forward only at cutover. Export/restore is versioned (§5); snapshot is a raw copy. The consolidation migration (0010) must preserve every `knowledge_records` row in `documents` and keep `documents_fts` consistent; `migrate verify` and `check` gate it.
 
@@ -431,7 +431,7 @@ Binary size, RSS and startup are plausible for a static SQLite-linked ReleaseFas
 - `migrate verify` passes on the legacy copy; quarantine preserved.
 - Migrations 0001–0012 apply cleanly on fresh and existing DBs; `user_version` correct; `PRAGMA foreign_key_check` empty after 0009/0010.
 - 0010 preserves every `knowledge_records` row (count + field assertions) and `documents_fts` matches `documents`.
-- Export/restore roundtrips: v1→v3 mapped, v3→v3 native.
+- Export/restore roundtrips: v3→v3 native (format version 2); a format version 1 export is rejected with `unsupported_format`.
 - Byte-cap and truncation-boundary tests fail the build on regression; `tools/list` does not grow over the measured v2 baseline (pinned exposure config).
 - Benchmark gates in §10 met or explicitly waived with rationale.
 - Token eval reports actual tokens, calls, latency and corrections; the ≥30% reduction is a goal with a written waiver, not a silent pass.
@@ -456,7 +456,7 @@ Binary size, RSS and startup are plausible for a static SQLite-linked ReleaseFas
 1. **Migration strategy: big-bang.** Full rewrite, one cutover. Mitigation: a defined golden corpus is the hard pre-cutover acceptance gate, plus a verified snapshot for rollback.
 2. **Knowledge store: consolidate into `documents`.** `knowledge_records` dropped after a field-complete migration; `record_kind` subtype avoids a CHECK rebuild. Mitigation: normative row mapping, collision pre-check, count/FTS assertions.
 3. **Toolchain: Zig 0.17.0 pinned.** Installed at `/Users/victor/bin/zig`. Mitigation: pin exactly, vendor the build, isolate std usage behind small wrappers so a future version bump is localized.
-4. **Export format breaks.** Version 2 with `links`; restore handles v1 by mapping. Documented, not silent.
+4. **Export format breaks.** Version 2 with `links`; `restore` rejects version 1 with `unsupported_format` instead of mapping it. Documented, not silent.
 5. **Dead v2 schema revived.** `daily_limit_overrides` and `calendar_review_assertions` get writer and reader (`override add`, `review daily --calendar-assert`).
 6. **LOC target rescoped.** Store+app ≤9k, total ≤12k with waiver; correctness and validation are never cut to hit it.
 
