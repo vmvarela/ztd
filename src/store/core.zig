@@ -1220,8 +1220,11 @@ fn validateMove(cmd: MoveCmd) !void {
     const closure_ok = cmd.closure_kind.len == 0 or std.mem.eql(u8, cmd.closure_kind, "completed") or
         std.mem.eql(u8, cmd.closure_kind, "cancelled") or std.mem.eql(u8, cmd.closure_kind, "unspecified");
     if (!closure_ok) return errors.invalid("closure kind must be completed, cancelled or unspecified, got \"{s}\"", .{cmd.closure_kind});
-    for (cmd.fields) |kv| {
+    for (cmd.fields, 0..) |kv, i| {
         if (trimmed(kv[0]).len == 0) return errors.invalid("field keys cannot be empty", .{});
+        for (cmd.fields[0..i]) |prev| {
+            if (std.mem.eql(u8, prev[0], kv[0])) return errors.invalid("duplicate field key \"{s}\"", .{kv[0]});
+        }
         if (isReservedField(kv[0])) {
             return errors.invalid("field \"{s}\" is reserved: waiting_on, resolution, context, client, project, captured_at and closed_at have their own columns", .{kv[0]});
         }
@@ -1235,6 +1238,21 @@ fn isReservedField(key: []const u8) bool {
     const reserved = [_][]const u8{ "context", "client", "project", "captured_at", "closed_at", "waiting_on", "resolution" };
     for (reserved) |r| if (std.mem.eql(u8, key, r)) return true;
     return false;
+}
+
+test "validateMove rejects duplicate field keys" {
+    const b = domain.Binding{ .profile = "personal", .actor = "tester", .scopes = &.{"personal"} };
+    const duplicate = [_][2][]const u8{ .{ "a", "1" }, .{ "a", "2" } };
+    try std.testing.expectError(error.Ztd, validateMove(.{
+        .binding = b,
+        .key = "k",
+        .id = "T-1",
+        .target = "next",
+        .fields = &duplicate,
+    }));
+    try std.testing.expectEqual(errors.Family.invalid_input, errors.getFamily());
+    const distinct = [_][2][]const u8{ .{ "a", "1" }, .{ "b", "2" } };
+    try validateMove(.{ .binding = b, .key = "k", .id = "T-1", .target = "next", .fields = &distinct });
 }
 
 pub fn moveWorkItem(s: *Store, a: std.mem.Allocator, cmd: MoveCmd, now: Timestamp) !domain.WorkItem {
