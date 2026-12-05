@@ -43,6 +43,73 @@ fn parseStored(comptime T: type, a: std.mem.Allocator, v: std.json.Value) !T {
     };
 }
 
+fn renderJson(a: std.mem.Allocator, v: std.json.Value) ![]const u8 {
+    var aw = std.Io.Writer.Allocating.init(a);
+    try jsonw.writeValue(a, &aw.writer, v);
+    return aw.written();
+}
+
+/// Rebuilds a stored result from its JSON using the same field specs as the writer.
+fn entityFromValue(comptime T: type, comptime specs: []const domain.FieldSpec, a: std.mem.Allocator, v: std.json.Value) !T {
+    comptime domain.validateSpecs(T, specs);
+    var out: T = std.mem.zeroes(T);
+    inline for (specs) |spec| {
+        const fv = if (v == .object) v.object.get(spec.json) else null;
+        if (fv) |value| {
+            @field(out, spec.field) = try fieldFromValue(@TypeOf(@field(out, spec.field)), spec, a, value);
+        } else if (spec.fallback) |fallback| {
+            @field(out, spec.field) = try dup(a, fallback);
+        }
+    }
+    return out;
+}
+
+fn fieldFromValue(comptime FieldT: type, comptime spec: domain.FieldSpec, a: std.mem.Allocator, v: std.json.Value) !FieldT {
+    return switch (spec.kind) {
+        .text, .empty_text, .ts => try dup(a, if (v == .string) v.string else ""),
+        .opt_text, .opt_ts => if (v != .string) null else try dup(a, v.string),
+        .int => if (v == .integer) v.integer else 0,
+        .int_nonzero, .truncated => if (v == .integer) @intCast(@max(0, v.integer)) else 0,
+        .boolean => if (v == .bool) v.bool else false,
+        .raw => if (v == .null) null else try renderJson(a, v),
+        .raw_nonempty => try renderJson(a, v),
+        .opt_json, .opt_json_nonempty => if (v == .null) null else try renderJson(a, v),
+        .obj => try entityFromValue(FieldT, spec.sub.?, a, v),
+        .opt_obj => blk: {
+            if (v == .null) break :blk null;
+            const Child = @typeInfo(FieldT).optional.child;
+            if (@typeInfo(Child) == .pointer) {
+                const p = try a.create(Child.child);
+                p.* = try entityFromValue(Child.child, spec.sub.?, a, v);
+                break :blk p;
+            }
+            break :blk try entityFromValue(Child, spec.sub.?, a, v);
+        },
+        .array_str, .array_str_nonempty => try stringArray(a, v),
+        .array_str_or_null => if (v == .null) null else try stringArray(a, v),
+        .array_obj_nonempty => try objectArray(FieldT, spec.sub.?, a, v),
+        .array_obj_or_null => if (v == .null) &.{} else try objectArray(FieldT, spec.sub.?, a, v),
+        .opt_array_obj => if (v == .null) null else try objectArray(@typeInfo(FieldT).optional.child, spec.sub.?, a, v),
+        .opt_array_str => if (v == .null) null else try stringArray(a, v),
+    };
+}
+
+fn stringArray(a: std.mem.Allocator, v: std.json.Value) ![]const []const u8 {
+    if (v != .array) return &.{};
+    const items = try a.alloc([]const u8, v.array.items.len);
+    // Non-string entries replay as "" like the canonical SourceRetrieval payload.
+    for (v.array.items, items) |item, *slot| slot.* = try dup(a, if (item == .string) item.string else "");
+    return items;
+}
+
+fn objectArray(comptime Slices: type, comptime specs: []const domain.FieldSpec, a: std.mem.Allocator, v: std.json.Value) !Slices {
+    const Elem = @typeInfo(Slices).pointer.child;
+    if (v != .array) return &.{};
+    const items = try a.alloc(Elem, v.array.items.len);
+    for (v.array.items, items) |item, *slot| slot.* = try entityFromValue(Elem, specs, a, item);
+    return items;
+}
+
 fn scanEntity(comptime T: type, comptime specs: []const domain.FieldSpec, a: std.mem.Allocator, stmt: anytype) !T {
     comptime {
         @setEvalBranchQuota(20_000);
@@ -71,10 +138,12 @@ fn scanField(comptime kind: domain.FieldKind, comptime T: type, a: std.mem.Alloc
         .opt_text => try dupOpt(a, stmt.optText(col)),
         .empty_text => try dup(a, stmt.text(col)),
         .int => stmt.int(col),
+        .int_nonzero => stmt.int(col),
         .boolean => stmt.int(col) != 0,
         .ts => |ctx| try reformat(a, stmt.text(col), ctx),
         .opt_ts => |ctx| if (stmt.optText(col)) |v| try reformat(a, v, ctx) else null,
         .raw => try dupOpt(a, stmt.optText(col)),
+        .raw_nonempty => try dup(a, stmt.text(col)),
         .opt_json => blk: {
             const v = stmt.optText(col) orelse break :blk null;
             if (v.len == 0 or std.mem.eql(u8, v, "[]") or std.mem.eql(u8, v, "null")) break :blk null;
@@ -85,7 +154,7 @@ fn scanField(comptime kind: domain.FieldKind, comptime T: type, a: std.mem.Alloc
             if (v.len == 0 or std.mem.eql(u8, v, "{}")) break :blk null;
             break :blk try dup(a, v);
         },
-        .array_obj_nonempty => @compileError("JSON-only field cannot be scanned"),
+        .obj, .opt_obj, .array_str, .array_str_or_null, .array_str_nonempty, .array_obj_nonempty, .array_obj_or_null, .opt_array_obj, .opt_array_str, .truncated => @compileError("JSON-only field cannot be scanned"),
     };
 }
 
@@ -378,22 +447,8 @@ pub const CaptureCmd = struct {
 fn outcomeFromValue(a: std.mem.Allocator, stored: []const u8) !domain.Outcome {
     const parsed = std.json.parseFromSlice(std.json.Value, a, stored, .{}) catch
         return .{ .kind = try dup(a, stored) };
-    const v = parsed.value;
-    if (v != .object) return .{ .kind = try dup(a, stored) };
-    var out = domain.Outcome{ .kind = try dup(a, jsonw.strField(v, "kind") orelse "") };
-    out.project_id = try dupOpt(a, jsonw.strField(v, "project_id"));
-    out.area_id = try dupOpt(a, jsonw.strField(v, "area_id"));
-    out.context_id = try dupOpt(a, jsonw.strField(v, "context_id"));
-    out.waiting_on = try dup(a, jsonw.strField(v, "waiting_on") orelse "");
-    out.review_after = try dupOpt(a, jsonw.strField(v, "review_after"));
-    out.reason = try dup(a, jsonw.strField(v, "reason") orelse "");
-    out.result_evidence = try dup(a, jsonw.strField(v, "result_evidence") orelse "");
-    if (jsonw.arrField(v, "titles")) |titles| {
-        var list: std.ArrayList([]const u8) = .empty;
-        for (titles) |t| if (t == .string) try list.append(a, try dup(a, t.string));
-        out.titles = list.items;
-    }
-    return out;
+    if (parsed.value != .object) return .{ .kind = try dup(a, stored) };
+    return entityFromValue(domain.Outcome, &domain.outcome_specs, a, parsed.value);
 }
 
 fn scanCapture(a: std.mem.Allocator, stmt: sqlite.Statement) !domain.Capture {
@@ -1381,30 +1436,7 @@ fn writeMoveRequest(w: *std.Io.Writer, cmd: MoveCmd) !void {
 }
 
 fn workItemFromValueFull(a: std.mem.Allocator, v: std.json.Value) !domain.WorkItem {
-    const fields_json = jsonw.field(v, "custom_fields");
-    return .{
-        .id = try dup(a, jsonw.strField(v, "id") orelse ""),
-        .scope = try dup(a, jsonw.strField(v, "scope") orelse ""),
-        .area_id = try dupOpt(a, jsonw.strField(v, "area_id")),
-        .project_id = try dupOpt(a, jsonw.strField(v, "project_id")),
-        .context_id = try dupOpt(a, jsonw.strField(v, "context_id")),
-        .title = try dup(a, jsonw.strField(v, "title") orelse ""),
-        .origin_capture_id = try dupOpt(a, jsonw.strField(v, "origin_capture_id")),
-        .lifecycle = try dup(a, jsonw.strField(v, "lifecycle") orelse "next"),
-        .waiting_on = try dup(a, jsonw.strField(v, "waiting_on") orelse ""),
-        .due_at = try dupOpt(a, jsonw.strField(v, "due_at")),
-        .closure_kind = try dup(a, jsonw.strField(v, "closure_kind") orelse ""),
-        .closed_at = try dupOpt(a, jsonw.strField(v, "closed_at")),
-        .resolution = try dup(a, jsonw.strField(v, "resolution") orelse ""),
-        .custom_fields_json = if (fields_json) |f| blk: {
-            var aw = std.Io.Writer.Allocating.init(a);
-            try std.json.Stringify.value(f, .{}, &aw.writer);
-            break :blk aw.written();
-        } else null,
-        .revision = jsonw.intField(v, "revision") orelse 0,
-        .created_at = try dup(a, jsonw.strField(v, "created_at") orelse ""),
-        .updated_at = try dup(a, jsonw.strField(v, "updated_at") orelse ""),
-    };
+    return entityFromValue(domain.WorkItem, &domain.work_item_specs, a, v);
 }
 
 test "capture writes one pending row and replays idempotently" {
@@ -2064,23 +2096,7 @@ fn scanCheckpoint(a: std.mem.Allocator, stmt: anytype) !domain.Checkpoint {
 }
 
 fn checkpointFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Checkpoint {
-    var evidence_json: ?[]const u8 = null;
-    if (jsonw.field(v, "evidence_refs")) |ev| {
-        var aw = std.Io.Writer.Allocating.init(a);
-        try std.json.Stringify.value(ev, .{}, &aw.writer);
-        evidence_json = aw.written();
-    }
-    return .{
-        .id = try dup(a, jsonw.strField(v, "id") orelse ""),
-        .scope = try dup(a, jsonw.strField(v, "scope") orelse ""),
-        .work_item_id = try dup(a, jsonw.strField(v, "work_item_id") orelse ""),
-        .result = try dup(a, jsonw.strField(v, "result") orelse ""),
-        .evidence_refs_json = evidence_json,
-        .uncertainties = try dup(a, jsonw.strField(v, "uncertainties") orelse ""),
-        .next_action = try dup(a, jsonw.strField(v, "next_action") orelse ""),
-        .created_at = try dup(a, jsonw.strField(v, "created_at") orelse ""),
-        .revision = jsonw.intField(v, "revision") orelse 0,
-    };
+    return entityFromValue(domain.Checkpoint, &domain.checkpoint_specs, a, v);
 }
 
 fn focusFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.FocusSession {
@@ -2370,17 +2386,7 @@ fn writeReviewRequest(w: *std.Io.Writer, cmd: ReviewCmd, derive: bool, calendar_
 }
 
 fn reviewFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Review {
-    return .{
-        .id = try dup(a, jsonw.strField(v, "id") orelse ""),
-        .profile = try dup(a, jsonw.strField(v, "profile") orelse ""),
-        .kind = try dup(a, jsonw.strField(v, "kind") orelse ""),
-        .period = try dup(a, jsonw.strField(v, "period") orelse ""),
-        .outcomes = try dup(a, jsonw.strField(v, "outcomes") orelse ""),
-        .coverage = try dup(a, jsonw.strField(v, "coverage") orelse ""),
-        .completion_state = try dup(a, jsonw.strField(v, "completion_state") orelse ""),
-        .created_at = try dup(a, jsonw.strField(v, "created_at") orelse ""),
-        .metrics_json = try metricsFromValue(a, v),
-    };
+    return entityFromValue(domain.Review, &domain.review_specs, a, v);
 }
 
 pub fn recordReview(s: *Store, a: std.mem.Allocator, cmd: ReviewCmd, derive: bool, calendar_assert: []const u8, now: Timestamp) !domain.Review {
@@ -2879,30 +2885,8 @@ fn scanDocument(a: std.mem.Allocator, stmt: anytype) !domain.Document {
 }
 
 fn documentFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Document {
-    return .{
-        .id = try dup(a, jsonw.strField(v, "id") orelse return errors.invalid("document result is missing id", .{})),
-        .scope = try dup(a, jsonw.strField(v, "scope") orelse ""),
-        .kind = try dup(a, jsonw.strField(v, "kind") orelse ""),
-        .slug = try dup(a, jsonw.strField(v, "slug") orelse ""),
-        .title = try dup(a, jsonw.strField(v, "title") orelse ""),
-        .body = try dup(a, jsonw.strField(v, "body") orelse ""),
-        .status = try dup(a, jsonw.strField(v, "status") orelse ""),
-        .revision = jsonw.intField(v, "revision") orelse 0,
-        .created_at = try dup(a, jsonw.strField(v, "created_at") orelse ""),
-        .updated_at = try dup(a, jsonw.strField(v, "updated_at") orelse ""),
-        .record_kind = try dupOpt(a, jsonw.strField(v, "record_kind")),
-        .rationale = try dupOpt(a, jsonw.strField(v, "rationale")),
-        .options_json = blk: {
-            const opt = jsonw.field(v, "options") orelse break :blk null;
-            var ow = std.Io.Writer.Allocating.init(a);
-            try jsonw.writeValue(a, &ow.writer, opt);
-            break :blk try dup(a, ow.written());
-        },
-        .approved_by = try dupOpt(a, jsonw.strField(v, "approved_by")),
-        .approved_at = try dupOpt(a, jsonw.strField(v, "approved_at")),
-        .valid_from = try dupOpt(a, jsonw.strField(v, "valid_from")),
-        .supersedes_id = try dupOpt(a, jsonw.strField(v, "supersedes_id")),
-    };
+    if (jsonw.strField(v, "id") == null) return errors.invalid("document result is missing id", .{});
+    return entityFromValue(domain.Document, &domain.document_specs, a, v);
 }
 
 fn requireScopeDeclared(s: *Store, scope: []const u8) !void {
@@ -3772,29 +3756,14 @@ fn recordSourceReviewWithHash(s: *Store, a: std.mem.Allocator, cmd: SourceReview
 
 fn sourceReviewResultFromValue(a: std.mem.Allocator, v: std.json.Value) !SourceReviewResult {
     const rev_value = jsonw.field(v, "review") orelse return errors.invalid("stored source review is missing review", .{});
-    var review = domain.SourceReview{
-        .id = try dup(a, jsonw.strField(rev_value, "id") orelse ""),
-        .source_id = try dup(a, jsonw.strField(rev_value, "source_id") orelse ""),
-        .batch_id = try dup(a, jsonw.strField(rev_value, "batch_id") orelse ""),
-        .result_kind = try dup(a, jsonw.strField(rev_value, "result_kind") orelse ""),
-        .coverage = try dup(a, jsonw.strField(rev_value, "coverage") orelse ""),
-        .retrieval = try domain.SourceRetrieval.fromValue(a, jsonw.field(rev_value, "retrieval")),
-        .capture_ids = null,
-        .created_at = try dup(a, jsonw.strField(rev_value, "created_at") orelse ""),
-    };
-    if (jsonw.arrField(rev_value, "capture_ids")) |list| {
-        var ids: std.ArrayList([]const u8) = .empty;
-        for (list) |id| {
-            if (id != .string) continue;
-            try ids.append(a, try dup(a, id.string));
-        }
-        review.capture_ids = ids.items;
-    }
     var captures: std.ArrayList(domain.Capture) = .empty;
     if (jsonw.arrField(v, "captures")) |list| {
         for (list) |item| try captures.append(a, try captureFromValue(a, item));
     }
-    return .{ .review = review, .captures = captures.items };
+    return .{
+        .review = try entityFromValue(domain.SourceReview, &domain.source_review_specs, a, rev_value),
+        .captures = captures.items,
+    };
 }
 
 // ------------------------------------------------- directory connector (observed)
@@ -4969,13 +4938,6 @@ pub fn searchDocumentsBy(
 }
 
 // ------------------------------------------------------- derived metrics
-
-fn metricsFromValue(a: std.mem.Allocator, v: std.json.Value) ![]const u8 {
-    const mv = jsonw.field(v, "metrics") orelse return "";
-    var aw = std.Io.Writer.Allocating.init(a);
-    try jsonw.writeValue(a, &aw.writer, mv);
-    return aw.written();
-}
 
 const PeriodRange = struct {
     start: Timestamp,

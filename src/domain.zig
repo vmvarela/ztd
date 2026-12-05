@@ -31,13 +31,24 @@ pub const FieldKind = union(enum) {
     opt_text,
     empty_text,
     int,
+    int_nonzero,
     boolean,
     ts: []const u8,
     opt_ts: []const u8,
     raw,
+    raw_nonempty,
     opt_json,
     opt_json_nonempty,
+    obj,
+    opt_obj,
+    array_str,
+    array_str_or_null,
+    array_str_nonempty,
     array_obj_nonempty,
+    array_obj_or_null,
+    opt_array_obj,
+    opt_array_str,
+    truncated,
 };
 
 pub const FieldSpec = struct {
@@ -45,6 +56,10 @@ pub const FieldSpec = struct {
     field: []const u8,
     kind: FieldKind,
     column: ?u8 = null,
+    /// Nested struct specs for `obj`, `opt_obj` and the object-array kinds.
+    sub: ?[]const FieldSpec = null,
+    /// Value used when a stored JSON object omits this key.
+    fallback: ?[]const u8 = null,
 };
 
 pub fn validateSpecs(comptime T: type, comptime specs: []const FieldSpec) void {
@@ -79,12 +94,39 @@ fn writeField(o: *json.Obj, comptime spec: FieldSpec, value: anytype) !void {
         .opt_text => try o.optStr(spec.json, value),
         .empty_text => if (value.len > 0) try o.str(spec.json, value),
         .int => try o.int(spec.json, value),
+        .int_nonzero => if (value > 0) try o.int(spec.json, @intCast(value)),
         .boolean => try o.boolean(spec.json, value),
         .ts => try o.str(spec.json, value),
         .opt_ts => try o.optStr(spec.json, value),
         .raw => if (value) |v| try o.raw(spec.json, v),
+        .raw_nonempty => if (value.len > 0 and !std.mem.eql(u8, value, "{}")) try o.raw(spec.json, value),
         .opt_json => if (value) |v| try o.raw(spec.json, v),
         .opt_json_nonempty => if (value) |v| try o.raw(spec.json, v),
+        .obj => {
+            var inner = try o.obj(spec.json);
+            try value.write(&inner);
+            try inner.end();
+        },
+        .opt_obj => if (value) |v| {
+            var inner = try o.obj(spec.json);
+            try v.write(&inner);
+            try inner.end();
+        },
+        .array_str => {
+            var arr = try o.arr(spec.json);
+            for (value) |s| try arr.str(s);
+            try arr.end();
+        },
+        .array_str_or_null => if (value) |list| {
+            var arr = try o.arr(spec.json);
+            for (list) |s| try arr.str(s);
+            try arr.end();
+        } else try o.raw(spec.json, "null"),
+        .array_str_nonempty => if (value.len > 0) {
+            var arr = try o.arr(spec.json);
+            for (value) |s| try arr.str(s);
+            try arr.end();
+        },
         .array_obj_nonempty => if (value.len > 0) {
             var arr = try o.arr(spec.json);
             for (value) |item| {
@@ -93,6 +135,35 @@ fn writeField(o: *json.Obj, comptime spec: FieldSpec, value: anytype) !void {
                 try io.end();
             }
             try arr.end();
+        },
+        .array_obj_or_null => if (value.len == 0) {
+            try o.raw(spec.json, "null");
+        } else {
+            var arr = try o.arr(spec.json);
+            for (value) |item| {
+                var io = try arr.obj();
+                try item.write(&io);
+                try io.end();
+            }
+            try arr.end();
+        },
+        .opt_array_obj => if (value) |list| {
+            var arr = try o.arr(spec.json);
+            for (list) |item| {
+                var io = try arr.obj();
+                try item.write(&io);
+                try io.end();
+            }
+            try arr.end();
+        },
+        .opt_array_str => if (value) |list| {
+            var arr = try o.arr(spec.json);
+            for (list) |s| try arr.str(s);
+            try arr.end();
+        },
+        .truncated => if (value > 0) {
+            try o.boolean("truncated", true);
+            try o.int("omitted", @intCast(value));
         },
     }
 }
@@ -104,11 +175,15 @@ pub const Scope = struct {
     created_at: []const u8,
 
     pub fn write(self: Scope, o: *json.Obj) !void {
-        try o.str("id", self.id);
-        try o.str("name", self.name);
-        try o.str("kind", self.kind);
-        try o.str("created_at", self.created_at);
+        try writeEntity(self, o, &scope_specs);
     }
+};
+
+pub const scope_specs = [_]FieldSpec{
+    .{ .json = "id", .field = "id", .kind = .text },
+    .{ .json = "name", .field = "name", .kind = .text },
+    .{ .json = "kind", .field = "kind", .kind = .text },
+    .{ .json = "created_at", .field = "created_at", .kind = .text },
 };
 
 pub const Profile = struct {
@@ -121,16 +196,18 @@ pub const Profile = struct {
     scopes: []const []const u8,
 
     pub fn write(self: Profile, o: *json.Obj) !void {
-        try o.str("id", self.id);
-        try o.str("name", self.name);
-        try o.str("kind", self.kind);
-        try o.str("owner_actor_id", self.owner_actor);
-        try o.str("timezone", self.timezone);
-        try o.str("status", self.status);
-        var a = try o.arr("scopes");
-        for (self.scopes) |s| try a.str(s);
-        try a.end();
+        try writeEntity(self, o, &profile_specs);
     }
+};
+
+pub const profile_specs = [_]FieldSpec{
+    .{ .json = "id", .field = "id", .kind = .text },
+    .{ .json = "name", .field = "name", .kind = .text },
+    .{ .json = "kind", .field = "kind", .kind = .text },
+    .{ .json = "owner_actor_id", .field = "owner_actor", .kind = .text },
+    .{ .json = "timezone", .field = "timezone", .kind = .text },
+    .{ .json = "status", .field = "status", .kind = .text },
+    .{ .json = "scopes", .field = "scopes", .kind = .array_str },
 };
 
 pub const Outcome = struct {
@@ -145,20 +222,20 @@ pub const Outcome = struct {
     result_evidence: []const u8 = "",
 
     pub fn write(self: Outcome, o: *json.Obj) !void {
-        try o.str("kind", self.kind);
-        if (self.titles.len > 0) {
-            var a = try o.arr("titles");
-            for (self.titles) |t| try a.str(t);
-            try a.end();
-        }
-        try o.optStr("project_id", self.project_id);
-        try o.optStr("area_id", self.area_id);
-        try o.optStr("context_id", self.context_id);
-        if (self.waiting_on.len > 0) try o.str("waiting_on", self.waiting_on);
-        try o.optStr("review_after", self.review_after);
-        if (self.reason.len > 0) try o.str("reason", self.reason);
-        if (self.result_evidence.len > 0) try o.str("result_evidence", self.result_evidence);
+        try writeEntity(self, o, &outcome_specs);
     }
+};
+
+pub const outcome_specs = [_]FieldSpec{
+    .{ .json = "kind", .field = "kind", .kind = .text },
+    .{ .json = "titles", .field = "titles", .kind = .array_str_nonempty },
+    .{ .json = "project_id", .field = "project_id", .kind = .opt_text },
+    .{ .json = "area_id", .field = "area_id", .kind = .opt_text },
+    .{ .json = "context_id", .field = "context_id", .kind = .opt_text },
+    .{ .json = "waiting_on", .field = "waiting_on", .kind = .empty_text },
+    .{ .json = "review_after", .field = "review_after", .kind = .opt_text },
+    .{ .json = "reason", .field = "reason", .kind = .empty_text },
+    .{ .json = "result_evidence", .field = "result_evidence", .kind = .empty_text },
 };
 
 pub const Capture = struct {
@@ -178,25 +255,25 @@ pub const Capture = struct {
     revision: i64,
 
     pub fn write(self: Capture, o: *json.Obj) !void {
-        try o.str("id", self.id);
-        try o.str("scope", self.scope);
-        try o.str("source_id", self.source_id);
-        try o.optStr("external_id", self.external_id);
-        try o.optStr("external_revision", self.external_revision);
-        try o.str("original_text", self.original_text);
-        try o.str("content_hash", self.content_hash);
-        try o.optStr("source_uri", self.source_uri);
-        try o.optStr("occurred_at", self.occurred_at);
-        try o.str("captured_at", self.captured_at);
-        try o.str("processing_state", self.state);
-        if (self.outcome) |out| {
-            var inner = try o.obj("processing_outcome");
-            try out.write(&inner);
-            try inner.end();
-        }
-        try o.optStr("review_after", self.review_after);
-        try o.int("revision", self.revision);
+        try writeEntity(self, o, &capture_specs);
     }
+};
+
+pub const capture_specs = [_]FieldSpec{
+    .{ .json = "id", .field = "id", .kind = .text },
+    .{ .json = "scope", .field = "scope", .kind = .text },
+    .{ .json = "source_id", .field = "source_id", .kind = .text },
+    .{ .json = "external_id", .field = "external_id", .kind = .opt_text },
+    .{ .json = "external_revision", .field = "external_revision", .kind = .opt_text },
+    .{ .json = "original_text", .field = "original_text", .kind = .text },
+    .{ .json = "content_hash", .field = "content_hash", .kind = .text },
+    .{ .json = "source_uri", .field = "source_uri", .kind = .opt_text },
+    .{ .json = "occurred_at", .field = "occurred_at", .kind = .opt_text },
+    .{ .json = "captured_at", .field = "captured_at", .kind = .text },
+    .{ .json = "processing_state", .field = "state", .kind = .text, .fallback = "pending" },
+    .{ .json = "processing_outcome", .field = "outcome", .kind = .opt_obj, .sub = &outcome_specs },
+    .{ .json = "review_after", .field = "review_after", .kind = .opt_text },
+    .{ .json = "revision", .field = "revision", .kind = .int },
 };
 
 pub const WorkItem = struct {
@@ -231,7 +308,7 @@ pub const work_item_specs = [_]FieldSpec{
     .{ .json = "context_id", .field = "context_id", .kind = .opt_text, .column = 4 },
     .{ .json = "title", .field = "title", .kind = .text, .column = 5 },
     .{ .json = "origin_capture_id", .field = "origin_capture_id", .kind = .opt_text, .column = 6 },
-    .{ .json = "lifecycle", .field = "lifecycle", .kind = .text, .column = 7 },
+    .{ .json = "lifecycle", .field = "lifecycle", .kind = .text, .column = 7, .fallback = "next" },
     .{ .json = "waiting_on", .field = "waiting_on", .kind = .empty_text, .column = 8 },
     .{ .json = "due_at", .field = "due_at", .kind = .opt_text, .column = 9 },
     .{ .json = "closure_kind", .field = "closure_kind", .kind = .empty_text, .column = 10 },
@@ -330,11 +407,15 @@ pub const Context = struct {
     revision: i64,
 
     pub fn write(self: Context, o: *json.Obj) !void {
-        try o.str("id", self.id);
-        try o.str("scope", self.scope);
-        try o.str("name", self.name);
-        try o.int("revision", self.revision);
+        try writeEntity(self, o, &context_specs);
     }
+};
+
+pub const context_specs = [_]FieldSpec{
+    .{ .json = "id", .field = "id", .kind = .text },
+    .{ .json = "scope", .field = "scope", .kind = .text },
+    .{ .json = "name", .field = "name", .kind = .text },
+    .{ .json = "revision", .field = "revision", .kind = .int },
 };
 
 pub const Project = struct {
@@ -393,10 +474,14 @@ pub const PlanItem = struct {
     position: i64,
 
     pub fn write(self: PlanItem, o: *json.Obj) !void {
-        try o.str("work_item_id", self.work_item_id);
-        try o.str("role", self.role);
-        try o.int("position", self.position);
+        try writeEntity(self, o, &plan_item_specs);
     }
+};
+
+pub const plan_item_specs = [_]FieldSpec{
+    .{ .json = "work_item_id", .field = "work_item_id", .kind = .text },
+    .{ .json = "role", .field = "role", .kind = .text },
+    .{ .json = "position", .field = "position", .kind = .int },
 };
 
 pub const Plan = struct {
@@ -443,79 +528,24 @@ pub const PlanBrief = struct {
     weekly_items: ?[]const WorkItem = null,
 
     pub fn write(self: PlanBrief, o: *json.Obj) !void {
-        try o.str("profile", self.profile);
-        try o.str("date", self.date);
-        if (self.goal) |g| {
-            var inner = try o.obj("goal");
-            try g.write(&inner);
-            try inner.end();
-        }
-        try writeWorkItemsOrNull(o, "mits", self.mits);
-        try writeWorkItemsOrNull(o, "next", self.next);
-        try writeWorkItemsOrNull(o, "waiting", self.waiting);
-        if (self.sources) |sources| {
-            var arr = try o.arr("sources");
-            for (sources) |s| {
-                var io = try arr.obj();
-                try s.write(&io);
-                try io.end();
-            }
-            try arr.end();
-        }
-        if (self.checkpoints) |cps| {
-            var arr = try o.arr("checkpoints");
-            for (cps) |cp| {
-                var io = try arr.obj();
-                try cp.write(&io);
-                try io.end();
-            }
-            try arr.end();
-        }
-        if (self.plan) |plan| {
-            var inner = try o.obj("plan");
-            try plan.write(&inner);
-            try inner.end();
-        }
-        if (self.needs_human) |items| {
-            var arr = try o.arr("needs_human");
-            for (items) |item| try arr.str(item);
-            try arr.end();
-        }
-        if (self.subgoals) |items| {
-            var arr = try o.arr("subgoals");
-            for (items) |item| {
-                var inner = try arr.obj();
-                try item.write(&inner);
-                try inner.end();
-            }
-            try arr.end();
-        }
-        if (self.weekly_plan) |plan| {
-            var inner = try o.obj("weekly_plan");
-            try plan.write(&inner);
-            try inner.end();
-        }
-        if (self.weekly_items) |items| try writeWorkItems(o, "weekly_items", items);
+        try writeEntity(self, o, &plan_brief_specs);
     }
+};
 
-    fn writeWorkItems(o: *json.Obj, name: []const u8, items: []const WorkItem) !void {
-        var arr = try o.arr(name);
-        for (items) |item| {
-            var io = try arr.obj();
-            try item.write(&io);
-            try io.end();
-        }
-        try arr.end();
-    }
-
-    // Go marshals a nil slice as null, and these lists start nil.
-    fn writeWorkItemsOrNull(o: *json.Obj, name: []const u8, items: []const WorkItem) !void {
-        if (items.len == 0) {
-            try o.raw(name, "null");
-            return;
-        }
-        try writeWorkItems(o, name, items);
-    }
+pub const plan_brief_specs = [_]FieldSpec{
+    .{ .json = "profile", .field = "profile", .kind = .text },
+    .{ .json = "date", .field = "date", .kind = .text },
+    .{ .json = "goal", .field = "goal", .kind = .opt_obj, .sub = &goal_specs },
+    .{ .json = "mits", .field = "mits", .kind = .array_obj_or_null },
+    .{ .json = "next", .field = "next", .kind = .array_obj_or_null },
+    .{ .json = "waiting", .field = "waiting", .kind = .array_obj_or_null },
+    .{ .json = "sources", .field = "sources", .kind = .opt_array_obj },
+    .{ .json = "checkpoints", .field = "checkpoints", .kind = .opt_array_obj },
+    .{ .json = "plan", .field = "plan", .kind = .opt_obj, .sub = &plan_specs },
+    .{ .json = "needs_human", .field = "needs_human", .kind = .opt_array_str },
+    .{ .json = "subgoals", .field = "subgoals", .kind = .opt_array_obj },
+    .{ .json = "weekly_plan", .field = "weekly_plan", .kind = .opt_obj, .sub = &plan_specs },
+    .{ .json = "weekly_items", .field = "weekly_items", .kind = .opt_array_obj },
 };
 
 pub const FocusSession = struct {
@@ -528,14 +558,18 @@ pub const FocusSession = struct {
     outcome: ?[]const u8 = null,
 
     pub fn write(self: FocusSession, o: *json.Obj) !void {
-        try o.str("id", self.id);
-        try o.str("profile", self.profile);
-        try o.str("actor", self.actor);
-        try o.str("work_item_id", self.work_item_id);
-        try o.str("started_at", self.started_at);
-        try o.optStr("ended_at", self.ended_at);
-        try o.optStr("outcome", self.outcome);
+        try writeEntity(self, o, &focus_session_specs);
     }
+};
+
+pub const focus_session_specs = [_]FieldSpec{
+    .{ .json = "id", .field = "id", .kind = .text },
+    .{ .json = "profile", .field = "profile", .kind = .text },
+    .{ .json = "actor", .field = "actor", .kind = .text },
+    .{ .json = "work_item_id", .field = "work_item_id", .kind = .text },
+    .{ .json = "started_at", .field = "started_at", .kind = .text },
+    .{ .json = "ended_at", .field = "ended_at", .kind = .opt_text },
+    .{ .json = "outcome", .field = "outcome", .kind = .opt_text },
 };
 
 pub const Review = struct {
@@ -550,20 +584,20 @@ pub const Review = struct {
     metrics_json: []const u8 = "",
 
     pub fn write(self: Review, o: *json.Obj) !void {
-        try o.str("id", self.id);
-        try o.str("profile", self.profile);
-        try o.str("kind", self.kind);
-        try o.str("period", self.period);
-        try o.str("outcomes", self.outcomes);
-        try o.str("coverage", self.coverage);
-        try o.str("completion_state", self.completion_state);
-        try o.str("created_at", self.created_at);
-        // Derived metrics are new in v3: omit them when empty so v2 documents
-        // keep their exact JSON shape.
-        if (self.metrics_json.len > 0 and !std.mem.eql(u8, self.metrics_json, "{}")) {
-            try o.raw("metrics", self.metrics_json);
-        }
+        try writeEntity(self, o, &review_specs);
     }
+};
+
+pub const review_specs = [_]FieldSpec{
+    .{ .json = "id", .field = "id", .kind = .text },
+    .{ .json = "profile", .field = "profile", .kind = .text },
+    .{ .json = "kind", .field = "kind", .kind = .text },
+    .{ .json = "period", .field = "period", .kind = .text },
+    .{ .json = "outcomes", .field = "outcomes", .kind = .text },
+    .{ .json = "coverage", .field = "coverage", .kind = .text },
+    .{ .json = "completion_state", .field = "completion_state", .kind = .text },
+    .{ .json = "created_at", .field = "created_at", .kind = .text },
+    .{ .json = "metrics", .field = "metrics_json", .kind = .raw_nonempty },
 };
 
 pub const Source = struct {
@@ -693,21 +727,19 @@ pub const SourceRetrieval = struct {
     }
 
     pub fn write(self: SourceRetrieval, o: *json.Obj) !void {
-        try o.str("window", self.window);
-        try o.str("cursor", self.cursor);
-        try o.int("requested_limit", self.requested_limit);
-        try o.int("provider_returned_limit", self.provider_returned_limit);
-        try o.boolean("complete_window", self.complete_window);
-        try o.boolean("truncated", self.truncated);
-        if (self.skipped > 0) try o.int("skipped", @intCast(self.skipped));
-        if (self.failures) |list| {
-            var arr = try o.arr("failures");
-            for (list) |f| try arr.str(f);
-            try arr.end();
-        } else {
-            try o.raw("failures", "null");
-        }
+        try writeEntity(self, o, &source_retrieval_specs);
     }
+};
+
+pub const source_retrieval_specs = [_]FieldSpec{
+    .{ .json = "window", .field = "window", .kind = .text },
+    .{ .json = "cursor", .field = "cursor", .kind = .text },
+    .{ .json = "requested_limit", .field = "requested_limit", .kind = .int },
+    .{ .json = "provider_returned_limit", .field = "provider_returned_limit", .kind = .int },
+    .{ .json = "complete_window", .field = "complete_window", .kind = .boolean },
+    .{ .json = "truncated", .field = "truncated", .kind = .boolean },
+    .{ .json = "skipped", .field = "skipped", .kind = .int_nonzero },
+    .{ .json = "failures", .field = "failures", .kind = .array_str_or_null },
 };
 
 test "source retrieval keeps canonical failure entries and defaults" {
@@ -747,25 +779,18 @@ pub const SourceReview = struct {
     omitted: usize = 0,
 
     pub fn write(self: SourceReview, o: *json.Obj) !void {
-        try o.str("id", self.id);
-        try o.str("source_id", self.source_id);
-        try o.str("batch_id", self.batch_id);
-        try o.str("result_kind", self.result_kind);
-        try o.str("coverage", self.coverage);
-        var inner = try o.obj("retrieval");
-        try self.retrieval.write(&inner);
-        try inner.end();
-        if (self.capture_ids) |list| {
-            var arr = try o.arr("capture_ids");
-            for (list) |id| try arr.str(id);
-            try arr.end();
-        } else {
-            try o.raw("capture_ids", "null");
-        }
-        try o.str("created_at", self.created_at);
-        if (self.omitted > 0) {
-            try o.boolean("truncated", true);
-            try o.int("omitted", @intCast(self.omitted));
-        }
+        try writeEntity(self, o, &source_review_specs);
     }
+};
+
+pub const source_review_specs = [_]FieldSpec{
+    .{ .json = "id", .field = "id", .kind = .text },
+    .{ .json = "source_id", .field = "source_id", .kind = .text },
+    .{ .json = "batch_id", .field = "batch_id", .kind = .text },
+    .{ .json = "result_kind", .field = "result_kind", .kind = .text },
+    .{ .json = "coverage", .field = "coverage", .kind = .text },
+    .{ .json = "retrieval", .field = "retrieval", .kind = .obj, .sub = &source_retrieval_specs },
+    .{ .json = "capture_ids", .field = "capture_ids", .kind = .array_str_or_null },
+    .{ .json = "created_at", .field = "created_at", .kind = .text },
+    .{ .json = "omitted", .field = "omitted", .kind = .truncated },
 };
