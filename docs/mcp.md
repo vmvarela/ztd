@@ -154,6 +154,11 @@ exist, their coverage (`unknown`, `unverified`, `partial`, `complete`,
   never `complete`. It never advances the source cursor.
 - Each item becomes one pending capture in the source's scope; the batch
   replays by idempotency key, so a retry does not duplicate captures.
+- Keep `retrieval` unchanged on retries, including when switching between
+  MCP and the CLI. Older MCP servers ignored this field. If retrying one of
+  those batches returns `idempotency_conflict`, omit `retrieval` and keep
+  everything else identical to recover the stored result. This does not
+  restore metadata the old server never recorded.
 - Limits: 64 KiB per item text, 500 items per batch. Omitting `retrieval`
   means the window is unknown. A reported batch updates `last_attempt_at`, not
   `last_success_at`.

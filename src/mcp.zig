@@ -638,7 +638,7 @@ fn toolSourceReview(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?
         .batch_id = try core.dup(a, argStr(args, "batch_id")),
         .key = try core.dup(a, argStr(args, "idempotency_key")),
         .result_kind = kind,
-        .retrieval = try domain.SourceRetrieval.fromValue(a, args),
+        .retrieval = try domain.SourceRetrieval.fromValue(a, jsonw.field(args orelse .null, "retrieval")),
         .items = try parseItems(a, args),
     }, now);
     var full_aw = Io.Writer.Allocating.init(a);
