@@ -100,6 +100,10 @@ pub fn cmdPrepare(c: *Cli, args: []const []const u8) !void {
 
 fn writePrepareText(c: *Cli, brief: domain.PlanBrief) !void {
     try c.out.print("Hoy — {s}\n", .{brief.date});
+    if (brief.active_focus) |active| {
+        try c.out.print("Foco abierto: {s} ({s})\n", .{ active.id, active.work_item_id });
+        if (active.next_action.len > 0) try c.out.print("  Siguiente paso: {s}\n", .{active.next_action});
+    }
     if (brief.goal) |goal| try c.out.print("Meta: {s}\n", .{goal.statement});
     if (brief.subgoals) |subgoals| {
         for (subgoals[0..@min(subgoals.len, 3)]) |goal| try c.out.print("Submeta: {s}\n", .{goal.statement});
@@ -129,6 +133,9 @@ fn writePrepareText(c: *Cli, brief: domain.PlanBrief) !void {
             continue;
         }
         try c.out.print("  • {s}\n", .{item.title});
+        if (brief.active_focus) |active| {
+            if (std.mem.eql(u8, active.work_item_id, item.id)) continue;
+        }
         if (brief.checkpoints) |checkpoints| for (checkpoints) |checkpoint| {
             if (std.mem.eql(u8, checkpoint.work_item_id, item.id) and checkpoint.next_action.len > 0) {
                 try c.out.print("    Siguiente paso: {s}\n", .{checkpoint.next_action});
@@ -138,11 +145,7 @@ fn writePrepareText(c: *Cli, brief: domain.PlanBrief) !void {
     var candidates: usize = 0;
     var omitted_candidates: usize = 0;
     for (brief.next) |item| {
-        var chosen = false;
-        for (brief.mits) |mit| if (std.mem.eql(u8, mit.id, item.id)) {
-            chosen = true;
-        };
-        if (chosen) continue;
+        if (brief.isMit(item.id)) continue;
         if (candidates >= 3) {
             omitted_candidates += 1;
             continue;

@@ -420,18 +420,29 @@ fn preparePacket(t: *T) !void {
     var r = try t.newInit();
     errdefer r.deinit();
 
-    var long_buf: std.ArrayList(u8) = .empty;
-    for (0..30) |_| try long_buf.appendSlice(t.a, "long title ");
-    const long_title = try long_buf.toOwnedSlice(t.a);
-    _ = try v3WorkItem(t, &r, "p1", long_title);
-    for (2..5) |i| {
-        const title = try std.fmt.allocPrint(t.a, "errand number {d}", .{i});
-        _ = try v3WorkItem(t, &r, try std.fmt.allocPrint(t.a, "p{d}", .{i}), title);
-    }
+    const mit = try v3WorkItem(t, &r, "p1", "Review draft");
     _ = try v3OK(t, try r.run(&.{ "capture", "--key", "p-pending", "still sitting in the inbox" }));
 
     var dbuf: [10]u8 = undefined;
     const date = today(t.io, &dbuf, 0);
+    _ = try v3OK(t, try r.run(&.{ "plan", "commit", "--period", date, "--item", try std.fmt.allocPrint(t.a, "{s}:mit", .{mit}) }));
+    const escaped = try t.a.alloc(u8, 120);
+    @memset(escaped, '&');
+    _ = try v3OK(t, try r.run(&.{ "goal", "set", "--statement", escaped }));
+    _ = try v3OK(t, try r.run(&.{ "focus", "start", mit }));
+    _ = try v3OK(t, try r.run(&.{ "focus", "checkpoint", "--result", "draft", "--next", escaped, mit }));
+    const single = try v3OK(t, try r.run(&.{ "prepare", "--packet", "--date", date }));
+    const data = try v3Data(t, single);
+    if (dataLen(single.raw) > 1536 or !truthy(data.get("truncated")) or try v3Num(t, data, "omitted") != 0)
+        return t.fail("expected text truncation without omitted candidates: {s}", .{single.raw});
+    const action = try v3Str(t, try v3Obj(t, data, "active_focus"), "next_action");
+    if (action.len == 0 or action.len >= escaped.len or !std.mem.startsWith(u8, escaped, action))
+        return t.fail("expected a short next action prefix, got {s}", .{action});
+    const long_title = try t.a.alloc(u8, 330);
+    @memset(long_title, 'x');
+    _ = try v3WorkItem(t, &r, "p2", long_title);
+    _ = try v3WorkItem(t, &r, "p3", "Collect notes");
+    _ = try v3WorkItem(t, &r, "p4", "Check sources");
     const pk = try v3OK(t, try r.run(&.{ "prepare", "--packet", "--date", date }));
     const pk_len = dataLen(pk.raw);
     if (pk_len > 1536) return t.fail("packet data is {d} bytes, want <= 1536", .{pk_len});
@@ -442,18 +453,39 @@ fn preparePacket(t: *T) !void {
     const got_date = try v3Str(t, pd, "date");
     if (!std.mem.eql(u8, got_date, date)) return t.fail("packet date \"{s}\", want \"{s}\"", .{ got_date, date });
     const cands = try v3Arr(t, pd, "candidates");
-    if (cands.items.len == 0 or cands.items.len > 3) return t.fail("packet has {d} candidates, want 1..3", .{cands.items.len});
-    for (cands.items) |raw| {
-        if (raw != .object) continue;
+    if (cands.items.len != 3) return t.fail("packet has {d} candidates, want 3", .{cands.items.len});
+    var candidate_ids: [3][]const u8 = undefined;
+    for (cands.items, 0..) |raw, i| {
+        if (raw != .object) return t.fail("candidate {d} is {s}", .{ i, kindOf(raw) });
+        candidate_ids[i] = try v3Str(t, raw.object, "id");
         const title = try v3Str(t, raw.object, "title");
         if (title.len > 120) return t.fail("candidate title is {d} chars, want <= 120: \"{s}\"", .{ title.len, title });
+        if (i == 0) {
+            const role = try v3Str(t, raw.object, "role");
+            if (!std.mem.eql(u8, role, "mit") or !std.mem.eql(u8, candidate_ids[i], mit))
+                return t.fail("first candidate is {s} ({s}), want planned MIT {s}", .{ role, candidate_ids[i], mit });
+        }
+        for (candidate_ids[0..i]) |previous| {
+            if (std.mem.eql(u8, previous, candidate_ids[i]))
+                return t.fail("candidate {d} duplicates item {s}", .{ i, candidate_ids[i] });
+        }
     }
+    const omitted = try v3Num(t, pd, "omitted");
+    if (omitted != 1) return t.fail("packet omitted {d} candidates, want 1", .{omitted});
     const pending = try v3Num(t, pd, "pending_captures");
     if (pending < 1) return t.fail("pending_captures {d}, want >= 1", .{pending});
     if (pd.get("waiting") == null) return t.fail("packet lacks waiting: {s}", .{try dataText(t, pk)});
 
     const full = try v3OK(t, try r.run(&.{ "prepare", "--date", date }));
     const full_len = dataLen(full.raw);
+    const next = try v3Arr(t, try v3Data(t, full), "next");
+    if (next.items.len != 4) return t.fail("prepare has {d} next items, want 4", .{next.items.len});
+    var mit_in_next = false;
+    for (next.items) |raw| {
+        if (raw != .object) continue;
+        if (std.mem.eql(u8, try v3Str(t, raw.object, "id"), mit)) mit_in_next = true;
+    }
+    if (!mit_in_next) return t.fail("planned MIT {s} is not also in next", .{mit});
     if (full_len <= pk_len) {
         return t.fail("packet ({d} bytes) is not smaller than the uncapped brief ({d} bytes)", .{ pk_len, full_len });
     }

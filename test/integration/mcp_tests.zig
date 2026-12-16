@@ -221,6 +221,30 @@ fn structuredHas(ctx: *Ctx, res: ToolResult, want: []const u8) bool {
     return false;
 }
 
+fn wantActiveFocus(ctx: *Ctx, cs: *mcp.Client, focus: ?Focus, next_action: ?[]const u8, label: []const u8) !void {
+    for ([_]bool{ false, true }) |packet| {
+        const res = try call(ctx, cs, "prepare", try mcp.obj(ctx.arena, &.{
+            .{ "date", mcp.val("2099-12-31") }, .{ "packet", mcp.boolean(packet) },
+        }));
+        try wantToolOK(ctx, label, res);
+        const active = harness.jget(res.structured.?, "active_focus");
+        if (focus) |want| {
+            const got = active orelse return ctx.fatal("{s}: missing active_focus: {s}", .{ label, scJSON(res) });
+            if (!std.mem.eql(u8, harness.jstr(got, "id") orelse "", want.id) or
+                !std.mem.eql(u8, harness.jstr(got, "work_item_id") orelse "", want.work_item_id))
+                return ctx.fatal("{s}: active_focus = {s}, want {s} on {s}", .{ label, scJSON(res), want.id, want.work_item_id });
+            if (next_action) |next| {
+                if (!std.mem.eql(u8, harness.jstr(got, "next_action") orelse "", next))
+                    return ctx.fatal("{s}: active_focus next_action = {s}, want \"{s}\"", .{ label, scJSON(res), next });
+            } else if (harness.jget(got, "next_action") != null) {
+                return ctx.fatal("{s}: active_focus has next_action before a checkpoint: {s}", .{ label, scJSON(res) });
+            }
+        } else if (active != null) {
+            return ctx.fatal("{s}: unexpected active_focus: {s}", .{ label, scJSON(res) });
+        }
+    }
+}
+
 fn containsID(items: []const WorkItem, id: []const u8) bool {
     for (items) |item| if (std.mem.eql(u8, item.id, id)) return true;
     return false;
@@ -429,15 +453,28 @@ pub fn testMCPStdioJourney(ctx: *Ctx) anyerror!void {
     if (!harness.isId(focus.id, "F-") or !std.mem.eql(u8, focus.work_item_id, item.id))
         return ctx.fatal("focus start = {s}, want F-YYYYMMDD-NNN on {s}", .{ scJSON(fsRes), item.id });
 
+    try wantActiveFocus(ctx, cs, focus, null, "before checkpoint");
+
     const cpRes = try call(ctx, cs, "checkpoint", try mcp.obj(ctx.arena, &.{
         .{ "idempotency_key", mcp.val("mcp-checkpoint-1") },
         .{ "work_item_id", mcp.val(item.id) },
         .{ "result", mcp.val("halfway through") },
+        .{ "next_action", mcp.val("review figures") },
     }));
     try wantToolOK(ctx, "checkpoint", cpRes);
     const cp = try ctx.decode(Checkpoint, cpRes.structured.?);
-    if (!std.mem.eql(u8, cp.work_item_id, item.id) or !std.mem.eql(u8, cp.result, "halfway through"))
+    if (!std.mem.eql(u8, cp.work_item_id, item.id) or !std.mem.eql(u8, cp.result, "halfway through") or
+        !std.mem.eql(u8, cp.next_action, "review figures"))
         return ctx.fatal("checkpoint = {s}, want result on {s}", .{ scJSON(cpRes), item.id });
+
+    const foreign = try mcp.Client.connect(ctx, db, &.{ "--scope", "opensource" });
+    defer foreign.close();
+    {
+        const focusClient = try mcp.Client.connect(ctx, db, &.{});
+        defer focusClient.close();
+        try wantActiveFocus(ctx, focusClient, focus, "review figures", "after reconnect");
+        try wantActiveFocus(ctx, foreign, null, null, "foreign scope during focus");
+    }
 
     const finRes = try call(ctx, cs, "focus_finish", try mcp.obj(ctx.arena, &.{
         .{ "idempotency_key", mcp.val("mcp-finish-1") },
@@ -448,6 +485,7 @@ pub fn testMCPStdioJourney(ctx: *Ctx) anyerror!void {
     const fin = try ctx.decode(Focus, finRes.structured.?);
     if (!std.mem.eql(u8, fin.id, focus.id) or fin.ended_at == null)
         return ctx.fatal("focus finish = {s}, want {s} with ended_at", .{ scJSON(finRes), focus.id });
+    try wantActiveFocus(ctx, cs, null, null, "after finish");
 
     const unplannedFocusRes = try call(ctx, cs, "focus_start", try mcp.obj(ctx.arena, &.{
         .{ "idempotency_key", mcp.val("mcp-focus-unplanned") },
@@ -560,8 +598,6 @@ pub fn testMCPStdioJourney(ctx: *Ctx) anyerror!void {
         return ctx.fatal("read error text = \"{s}\", want it to contain invalid_input", .{bigRead.text});
 
     // Scope boundary: foreign and missing IDs must be indistinguishable.
-    const foreign = try mcp.Client.connect(ctx, db, &.{ "--scope", "opensource" });
-    defer foreign.close();
     const hidden = try call(ctx, foreign, "read", try mcp.obj(ctx.arena, &.{
         .{ "ids", try mcp.arr(ctx.arena, &.{mcp.val(cap.id)}) },
     }));

@@ -86,7 +86,8 @@ Token cost lives in three places: MCP tool schemas loaded per session, tool outp
 **Truncation is normative, not best-effort.** A capped response that would exceed its cap truncates in a fixed order and adds `"truncated": true` and `"omitted": N`; it never emits invalid JSON or cuts mid-string. Per response:
 
 - `inbox next`: capture excerpt ≤280 chars; the full body is fetched by `show`/`read`, never inlined.
-- `prepare --packet`: ≤3 candidates, title ≤120 chars, IDs for evidence; no bodies. The **default `prepare` (v2 full brief) is intentionally uncapped** — it is the human/debug view; hosts opt into `--packet` for the compact decision view. The ≥30% journey goal assumes the host uses `--packet`.
+- `prepare --packet`: ≤3 distinct candidates, MITs first, then remaining next items. `omitted` counts distinct candidates not shown. Titles, goal statements and next actions use UTF-8 prefixes of at most 120 bytes. No bodies. The default `prepare` is uncapped and preserves membership in both `mits` and `next`. The ≥30% journey goal assumes the host uses `--packet`.
+- Both forms include `active_focus` (`id`, `work_item_id`, optional `next_action` from the latest task checkpoint) only for an open session matching the bound actor, profile and visible scopes, regardless of the requested plan date.
 - `source review`: counts, watermark and at most 10 capture IDs plus a fetch hint, so a 500-item batch fits; `--full` returns the complete list.
 - `trace`: first hop from each endpoint, middle summarized as `"omitted": N`; labels are never shortened. Fan-out is bounded deterministically: neighbors ordered by `(relation, to_id)` and truncated in that order, so cap−1/cap+1 fixtures are stable.
 - `review --derive`: metrics only; narrative stays in the stored review, read explicitly.
