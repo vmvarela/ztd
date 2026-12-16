@@ -33,9 +33,11 @@ pub const migrations = [_]Migration{
 
 pub const Store = struct {
     db: sqlite.Db,
-    commit_guard_ctx: ?*anyopaque = null,
-    commit_guard: ?*const fn (*anyopaque) bool = null,
-    commit_guard_release: ?*const fn (*anyopaque) void = null,
+    commit_guard: ?struct {
+        context: *anyopaque,
+        acquire: *const fn (*anyopaque) bool,
+        release: *const fn (*anyopaque) void,
+    } = null,
 
     /// Opens the database and applies every migration not yet in user_version.
     pub fn open(path: [:0]const u8) errors.Ztd!Store {
@@ -78,27 +80,20 @@ pub const Store = struct {
         return version;
     }
 
-    fn bootstrap(self: *Store) errors.Ztd!void {
+    fn migrationVersion(self: *Store) errors.Ztd!i64 {
         const version = try self.userVersion();
-        const highest: i64 = migrations.len;
-        if (version < 0) {
-            return errors.fail(.db_incompatible, "database schema version {d} is negative", .{version});
-        }
-        if (version > highest) {
-            return errors.fail(.db_incompatible, "database schema version {d} is newer than the highest supported version {d}", .{ version, highest });
-        }
-        if (version == highest) return;
+        if (version > migrations.len)
+            return errors.fail(.db_incompatible, "database schema version {d} is newer than the highest supported version {d}", .{ version, migrations.len });
+        return version;
+    }
+
+    fn bootstrap(self: *Store) errors.Ztd!void {
+        if (try self.migrationVersion() == migrations.len) return;
         while (true) {
             try self.db.begin();
             errdefer self.db.rollback();
-            const current = try self.userVersion();
-            if (current < 0) {
-                return errors.fail(.db_incompatible, "database schema version {d} is negative", .{current});
-            }
-            if (current > highest) {
-                return errors.fail(.db_incompatible, "database schema version {d} is newer than the highest supported version {d}", .{ current, highest });
-            }
-            if (current == highest) {
+            const current = try self.migrationVersion();
+            if (current == migrations.len) {
                 try self.db.commit();
                 return;
             }
@@ -139,15 +134,13 @@ pub const Store = struct {
     }
 
     pub fn commit(self: *Store) errors.Ztd!void {
-        var guarded = false;
         if (self.commit_guard) |guard| {
-            if (!guard(self.commit_guard_ctx.?)) {
+            if (!guard.acquire(guard.context)) {
                 self.db.rollback();
                 return errors.fail(.io_error, "request cancelled or workspace profile changed", .{});
             }
-            guarded = true;
         }
-        defer if (guarded) self.commit_guard_release.?(self.commit_guard_ctx.?);
+        defer if (self.commit_guard) |guard| guard.release(guard.context);
         self.db.commit() catch |e| {
             self.db.rollback();
             return e;
@@ -170,9 +163,7 @@ test "commit guard rolls back when cancellation wins before commit" {
         fn release(_: *anyopaque) void {}
     };
     var marker: u8 = 0;
-    s.commit_guard_ctx = &marker;
-    s.commit_guard = Guard.reject;
-    s.commit_guard_release = Guard.release;
+    s.commit_guard = .{ .context = &marker, .acquire = Guard.reject, .release = Guard.release };
     try s.begin();
     try s.db.exec("INSERT INTO guarded VALUES (1)");
     try std.testing.expectError(error.Ztd, s.commit());

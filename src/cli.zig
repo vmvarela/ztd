@@ -12,6 +12,7 @@ const jsonw = @import("json.zig");
 const domain = @import("domain.zig");
 const store_mod = @import("store/store.zig");
 const core = @import("store/core.zig");
+const compact = @import("compact.zig");
 const doc = @import("docs.zig");
 const mcp = @import("mcp.zig");
 const version = @import("version.zig").version;
@@ -206,31 +207,22 @@ pub fn run(init: std.process.Init, w: *Io.Writer, ew: *Io.Writer, args: []const 
             c.json = true;
             continue;
         }
-        if (std.mem.eql(u8, arg, "--db") or std.mem.startsWith(u8, arg, "--db=")) {
-            explicit_db = true;
-            if (std.mem.startsWith(u8, arg, "--db=")) {
-                c.db = arg["--db=".len..];
-                continue;
-            }
-            if (i + 1 >= args.len) {
-                try failEnvelope(&c, "", .invalid_input, "--db needs a value");
+        const eq = std.mem.indexOfScalar(u8, arg, '=');
+        const name = if (eq) |at| arg[0..at] else arg;
+        if (std.mem.eql(u8, name, "--db") or std.mem.eql(u8, name, "--actor")) {
+            const value = if (eq) |at| arg[at + 1 ..] else if (i + 1 < args.len) blk: {
+                i += 1;
+                break :blk args[i];
+            } else {
+                try failEnvelope(&c, "", .invalid_input, if (std.mem.eql(u8, name, "--db")) "--db needs a value" else "--actor needs a value");
                 return 1;
+            };
+            if (std.mem.eql(u8, name, "--db")) {
+                explicit_db = true;
+                c.db = value;
+            } else {
+                c.actor = value;
             }
-            i += 1;
-            c.db = args[i];
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--actor") or std.mem.startsWith(u8, arg, "--actor=")) {
-            if (std.mem.startsWith(u8, arg, "--actor=")) {
-                c.actor = arg["--actor=".len..];
-                continue;
-            }
-            if (i + 1 >= args.len) {
-                try failEnvelope(&c, "", .invalid_input, "--actor needs a value");
-                return 1;
-            }
-            i += 1;
-            c.actor = args[i];
             continue;
         }
         try rest.append(a, arg);
@@ -578,19 +570,7 @@ fn cmdInbox(c: *Cli, args: []const []const u8) !void {
     var opened = try bound(c, oneScope(parsed.get("scope", "")));
     defer opened.st.close();
     const cap = try core.inboxNext(&opened.st, c.arena, opened.b, nowSeconds(c));
-    var aw = Io.Writer.Allocating.init(c.arena);
-    var o = try jsonw.Obj.init(&aw.writer);
-    try cap.write(&o);
-    try o.end();
-    if (aw.written().len <= core.inbox_cap) return succeedData(c, "inbox next", aw.written());
-    // Over the byte cap: re-emit with an excerpt and a truncation marker.
-    var aw2 = Io.Writer.Allocating.init(c.arena);
-    var o2 = try jsonw.Obj.init(&aw2.writer);
-    const short = try core.clipCapture(c.arena, cap, core.inbox_excerpt);
-    try short.write(&o2);
-    try o2.boolean("truncated", true);
-    try o2.end();
-    try succeedData(c, "inbox next", aw2.written());
+    try succeedData(c, "inbox next", try compact.inbox(c.arena, cap, null));
 }
 
 // ------------------------------------------------------------------ process
@@ -888,11 +868,7 @@ fn cmdMove(c: *Cli, args: []const []const u8) !void {
 // --------------------------------------------------------------------- goal
 
 fn writeJson(c: *Cli, command: []const u8, value: anytype) !void {
-    var aw = Io.Writer.Allocating.init(c.arena);
-    var o = try jsonw.Obj.init(&aw.writer);
-    try value.write(&o);
-    try o.end();
-    try succeedData(c, command, aw.written());
+    try succeedData(c, command, try jsonw.encodeObject(c.arena, value));
 }
 
 fn cmdGoal(c: *Cli, args: []const []const u8) !void {
@@ -2002,27 +1978,7 @@ fn sourceReview(c: *Cli, args: []const []const u8) !void {
         .retrieval = retrieval,
         .items = items.items,
     }, nowSeconds(c));
-    try emitSourceReview(c, "source review", out, p.has("full"));
-}
-
-/// Emits a source review under its byte cap: the full list only when it fits or
-/// `full` was asked for, otherwise the first captures that fit (ten at most)
-/// with the review recording how many were cut.
-fn emitSourceReview(c: *Cli, command: []const u8, out: core.SourceReviewResult, full: bool) !void {
-    var full_aw = Io.Writer.Allocating.init(c.arena);
-    try renderSourceReview(&full_aw.writer, out, out.captures.len);
-    if (full or full_aw.written().len <= core.source_review_cap) {
-        return succeedData(c, command, full_aw.written());
-    }
-    var shown = @min(core.compact_capture_ids, out.captures.len);
-    while (true) {
-        var aw = Io.Writer.Allocating.init(c.arena);
-        try renderSourceReview(&aw.writer, out, shown);
-        if (aw.written().len <= core.source_review_cap or shown == 0) {
-            return succeedData(c, command, aw.written());
-        }
-        shown -= 1;
-    }
+    try succeedData(c, "source review", try compact.sourceReview(c.arena, out, p.has("full")));
 }
 
 fn sourceScan(c: *Cli, args: []const []const u8) !void {
@@ -2037,33 +1993,7 @@ fn sourceScan(c: *Cli, args: []const []const u8) !void {
     var r = try bound(c, oneScope(p.get("scope", "")));
     defer r.st.close();
     const out = try core.scanDirectory(&r.st, c.arena, c.io, r.b, id, p.get("key", ""), nowSeconds(c));
-    try emitSourceReview(c, "source scan", out, p.has("full"));
-}
-
-/// Renders the `source review` data block: captures first, then the review, as
-/// the v2 map-based envelope orders them. `shown` is the exact capture count.
-fn renderSourceReview(w: *Io.Writer, out: core.SourceReviewResult, shown: usize) !void {
-    var o = try jsonw.Obj.init(w);
-    var arr = try o.arr("captures");
-    for (out.captures[0..shown]) |cap| {
-        var item = try arr.obj();
-        try cap.write(&item);
-        try item.end();
-    }
-    try arr.end();
-    var rev = try o.obj("review");
-    var view = out.review;
-    if (shown < out.captures.len) {
-        if (out.review.capture_ids) |ids| {
-            if (ids.len > shown) {
-                view.capture_ids = ids[0..shown];
-                view.omitted = ids.len - shown;
-            }
-        }
-    }
-    try view.write(&rev);
-    try rev.end();
-    try o.end();
+    try succeedData(c, "source scan", try compact.sourceReview(c.arena, out, p.has("full")));
 }
 
 fn sourceDelete(c: *Cli, args: []const []const u8) !void {
@@ -2446,48 +2376,13 @@ fn cmdMcp(c: *Cli, args: []const []const u8) !void {
 
 // -------------------------------------------------------------- provenance
 
-const trace_cap = 1024;
-
-fn renderTrace(a: std.mem.Allocator, t: core.TraceResult, edges: []const core.TraceEdge, omitted: i64) ![]const u8 {
-    var aw = Io.Writer.Allocating.init(a);
-    var o = try jsonw.Obj.init(&aw.writer);
-    try o.str("id", t.id);
-    try o.str("kind", t.kind);
-    if (t.label.len > 0) try o.str("label", t.label);
-    var arr = try o.arr("edges");
-    for (edges) |e| {
-        var item = try arr.obj();
-        try item.str("relation", e.relation);
-        try item.str("from_type", e.from_type);
-        try item.str("from_id", e.from_id);
-        try item.str("to_type", e.to_type);
-        try item.str("to_id", e.to_id);
-        try item.end();
-    }
-    try arr.end();
-    if (omitted > 0) {
-        try o.int("omitted", omitted);
-        try o.boolean("truncated", true);
-    }
-    try o.end();
-    return aw.written();
-}
-
 fn cmdTrace(c: *Cli, args: []const []const u8) !void {
     const p = try parseFlags(c.arena, args, &.{});
     if (p.positional.len != 1) return errors.invalid("usage: trace ID", .{});
     var r = try bound(c, &.{});
     defer r.st.close();
     const t = try core.traceEntity(&r.st, c.arena, r.b, p.positional[0]);
-    var edges = t.edges;
-    var omitted: i64 = 0;
-    var data = try renderTrace(c.arena, t, edges, omitted);
-    while (data.len > trace_cap and edges.len > 0) {
-        edges = edges[0 .. edges.len - 1];
-        omitted += 1;
-        data = try renderTrace(c.arena, t, edges, omitted);
-    }
-    try succeedData(c, "trace", data);
+    try succeedData(c, "trace", try compact.trace(c.arena, t));
 }
 
 fn docSupersede(c: *Cli, args: []const []const u8) !void {

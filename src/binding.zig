@@ -56,16 +56,8 @@ pub fn resolve(
 fn hintScope(v: std.json.Value, declared: []const domain.Scope) ?[]const u8 {
     if (v != .object) return null;
     const obj = v.object;
-    const context = blk: {
-        const raw = obj.get("context") orelse break :blk "";
-        if (raw != .string) return null;
-        break :blk core.trimmed(raw.string);
-    };
-    const client = blk: {
-        const raw = obj.get("client") orelse break :blk "";
-        if (raw != .string) return null;
-        break :blk core.trimmed(raw.string);
-    };
+    const context = hintString(obj, "context") orelse return null;
+    const client = hintString(obj, "client") orelse return null;
     if (context.len > 0) {
         for (declared) |s| if (std.mem.eql(u8, s.id, context)) return s.id;
     }
@@ -78,6 +70,12 @@ fn hintScope(v: std.json.Value, declared: []const domain.Scope) ?[]const u8 {
         for (declared) |s| if (std.mem.eql(u8, s.id, "personal")) return s.id;
     }
     return null;
+}
+
+fn hintString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const raw = obj.get(key) orelse return "";
+    if (raw != .string) return null;
+    return core.trimmed(raw.string);
 }
 
 fn covers(owned: []const []const u8, id: []const u8) bool {

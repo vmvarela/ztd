@@ -227,6 +227,14 @@ pub const Arr = struct {
     }
 };
 
+pub fn encodeObject(a: std.mem.Allocator, value: anytype) ![]const u8 {
+    var out = Io.Writer.Allocating.init(a);
+    var obj = try Obj.init(&out.writer);
+    try value.write(&obj);
+    try obj.end();
+    return out.written();
+}
+
 /// Emits a parsed JSON value with object keys sorted, matching Go's map
 /// marshaling of decoded documents.
 pub fn writeValue(a: std.mem.Allocator, w: *Io.Writer, v: std.json.Value) !void {
