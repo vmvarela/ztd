@@ -3,7 +3,7 @@
 set -eu
 zig=${ZIG:-zig}
 
-"$zig" fmt --check src test build.zig
+"$zig" fmt --check src test build.zig install_assets.zig
 "$zig" build --release=fast
 "$zig" build test
 "$zig" build corpus

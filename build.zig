@@ -77,13 +77,21 @@ fn productModule(
     root: std.Build.LazyPath,
     c: *std.Build.Module,
 ) *std.Build.Module {
+    const install_assets = b.createModule(.{
+        .root_source_file = b.path("install_assets.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const mod = b.createModule(.{
         .root_source_file = root,
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .strip = optimize == .fast or optimize == .small,
-        .imports = &.{.{ .name = "c", .module = c }},
+        .imports = &.{
+            .{ .name = "c", .module = c },
+            .{ .name = "install_assets", .module = install_assets },
+        },
     });
     mod.addCSourceFile(.{
         .file = b.path("third_party/sqlite/sqlite3.c"),

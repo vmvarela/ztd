@@ -226,6 +226,13 @@ Review the selected profile before starting an agent. Reconnect
 
 Run `ztd --help` for the command list; each command rejects unknown flags with `invalid_input`.
 
+## Navigating the code
+
+Start at `src/cli.zig` for a command or `src/mcp/tools.zig` for a tool.
+Both call the same functions in `src/store/`. For example, `ztd process`
+and `process_capture` both call `process` in `src/store/inbox.zig`.
+See the [source map](docs/architecture.md#source-map) for other entry points.
+
 ## Documentation
 
 - [Product specification](docs/spec.md)
@@ -240,17 +247,17 @@ Run `ztd --help` for the command list; each command rejects unknown flags with `
 ## Checks
 
 ```sh
-zig fmt --check src test build.zig
+zig fmt --check src test build.zig install_assets.zig
 zig build test
 zig build --release=fast
 zig build corpus
 zig build integration
 ```
 
-`scripts/check.sh` runs the same list. `corpus` replays recorded CLI and
-database state against the built binary; `integration` drives the MCP server
-over stdio and exercises the installer. Both run the real binary as a
-subprocess.
+`scripts/check.sh` runs all five checks. Unit tests live beside the code
+and run through `src/tests.zig`. Both `test/corpus/` and `test/integration/`
+run the real binary: the former compares CLI output and database state with
+recorded expectations, the latter exercises CLI, MCP, profiles and installation.
 
 ## License
 

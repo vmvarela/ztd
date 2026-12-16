@@ -7,9 +7,14 @@ test {
     _ = @import("domain.zig");
     _ = @import("docs.zig");
     _ = @import("cli.zig");
+    _ = @import("cli/setup.zig");
+    _ = @import("compact.zig");
     _ = @import("config.zig");
     _ = @import("mcp.zig");
-    _ = @import("mcp_transport.zig");
+    _ = @import("mcp/tools.zig");
     _ = @import("store/store.zig");
-    _ = @import("store/core.zig");
+    _ = @import("store/inbox.zig");
+    _ = @import("store/work.zig");
+    _ = @import("store/planning.zig");
+    _ = @import("store/documents.zig");
 }

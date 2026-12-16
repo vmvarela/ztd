@@ -11,7 +11,7 @@ const Io = std.Io;
 const errors = @import("errors.zig");
 const jsonw = @import("json.zig");
 const timeutil = @import("timeutil.zig");
-const embedded = @import("install_assets.zig");
+const embedded = @import("install_assets");
 
 pub const manifest_name = ".ztd-assets.json";
 const manifest_format = 1;
@@ -353,8 +353,7 @@ fn replaceFile(a: std.mem.Allocator, io: Io, path: []const u8, data: []const u8)
 }
 
 test "embedded bundle matches the repository trees" {
-    // Guards against a stale src/install_bundle: the copy, the generated list
-    // and the published bundles must agree byte for byte.
+    // Guards against missing or stale asset entries.
     const a = std.testing.allocator;
     const io = std.testing.io;
     const cases = [_]struct { prefix: []const u8, dir: []const u8, sub: []const u8 }{
