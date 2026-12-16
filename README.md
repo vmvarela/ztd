@@ -143,6 +143,12 @@ The database is the only authority. Default path: `ZTD_DB` or
 before upgrading: opening one applies migrations, and older binaries reject
 newer schemas.
 
+JSON exports now use format 3 and include all goals. Older binaries cannot
+restore them. If you have a format 2 export, **make a new export from the
+original database** or use a SQLite snapshot. `restore` still accepts format 2
+but warns that the file contains no goal rows. Restoring it cannot recover
+those goals.
+
 Scopes separate personal, open-source and client work inside one file. They
 are user configuration: `init` and `scope add` declare them, nothing is seeded
 behind your back, and a `ScopeBinding` is fixed before a command runs — queries

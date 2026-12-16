@@ -9,7 +9,7 @@ const check = @import("check.zig");
 
 const TableDef = struct { name: []const u8, pk: []const u8 };
 
-const canonical_tables = [_]TableDef{
+const v2_tables = [_]TableDef{
     .{ .name = "scopes", .pk = "id" },
     .{ .name = "profiles", .pk = "id" },
     .{ .name = "profile_scopes", .pk = "profile_id, scope_id" },
@@ -35,6 +35,7 @@ const canonical_tables = [_]TableDef{
     .{ .name = "import_runs", .pk = "id" },
     .{ .name = "legacy_records", .pk = "source, entity_type, entity_id" },
 };
+const canonical_tables = v2_tables ++ [_]TableDef{.{ .name = "goals", .pk = "id" }};
 
 fn lessTable(_: void, a: TableDef, b: TableDef) bool {
     return std.mem.order(u8, a.name, b.name) == .lt;
@@ -65,7 +66,7 @@ pub fn exportTo(s: *Store, a: std.mem.Allocator, io: std.Io, out: []const u8) !v
     var aw = std.Io.Writer.Allocating.init(a);
     var o = try jsonw.Obj.init(&aw.writer);
     try o.str("format", "ztd-export");
-    try o.int("version", 2);
+    try o.int("version", 3);
     var tables = try o.obj("tables");
     // One read transaction: without it each SELECT takes its own WAL snapshot
     // and a concurrent writer can leave a torn export that restores cleanly.
@@ -106,7 +107,8 @@ pub fn exportTo(s: *Store, a: std.mem.Allocator, io: std.Io, out: []const u8) !v
     };
 }
 
-pub const TableCount = struct { name: []const u8, count: i64 };
+const TableCount = struct { name: []const u8, count: i64 };
+pub const RestoreReport = struct { version: i64, tables: []const TableCount };
 
 fn lessCount(_: void, a: TableCount, b: TableCount) bool {
     return std.mem.order(u8, a.name, b.name) == .lt;
@@ -172,12 +174,7 @@ fn insertExportRow(s: *Store, a: std.mem.Allocator, table: []const u8, cols: std
     };
 }
 
-fn knownTable(name: []const u8) bool {
-    for (canonical_tables) |def| if (std.mem.eql(u8, def.name, name)) return true;
-    return false;
-}
-
-pub fn restoreFrom(s: *Store, a: std.mem.Allocator, io: std.Io, from: []const u8, profile: ?[]const u8) ![]const TableCount {
+pub fn restoreFrom(s: *Store, a: std.mem.Allocator, io: std.Io, from: []const u8, profile: ?[]const u8) !RestoreReport {
     if (shared.trimmed(from).len == 0) return errors.invalid("restore source is required", .{});
     const raw = std.Io.Dir.cwd().readFileAlloc(io, from, a, .limited(1 << 31)) catch |e|
         return errors.fail(.io_error, "read export: {s}", .{@errorName(e)});
@@ -188,35 +185,33 @@ pub fn restoreFrom(s: *Store, a: std.mem.Allocator, io: std.Io, from: []const u8
         return errors.fail(.unsupported_format, "input is not a valid export document: not an object", .{});
     }
     const format = jsonw.strField(doc, "format") orelse "";
-    const version = jsonw.intField(doc, "version") orelse 0;
-    if (!std.mem.eql(u8, format, "ztd-export") or version != 2) {
-        return errors.fail(
-            .unsupported_format,
-            "unsupported export format \"{s}\" version {d} (want ztd-export version 2)",
-            .{ format, version },
-        );
+    if (!std.mem.eql(u8, format, "ztd-export"))
+        return errors.fail(.unsupported_format, "expected a ztd-export document", .{});
+    const version = switch (jsonw.field(doc, "version") orelse .null) {
+        .integer => |n| n,
+        else => return errors.fail(.unsupported_format, "expected an integer export version", .{}),
+    };
+    const defs: []const TableDef = switch (version) {
+        2 => &v2_tables,
+        3 => &canonical_tables,
+        else => return errors.fail(.unsupported_format, "unsupported export version {d} (want 2 or 3)", .{version}),
+    };
+    const tables_obj = switch (jsonw.field(doc, "tables") orelse .null) {
+        .object => |obj| obj,
+        else => return errors.fail(.unsupported_format, "expected a tables object", .{}),
+    };
+    for (defs) |def| {
+        const rows = tables_obj.get(def.name) orelse return errors.fail(.unsupported_format, "export is missing table {s}", .{def.name});
+        if (rows != .array) return errors.fail(.unsupported_format, "table {s} is not an array", .{def.name});
     }
-    const empty_tables = std.json.ObjectMap.init(a, &.{}, &.{}) catch return errors.fail(.io_error, "out of memory", .{});
-    const tables_val = jsonw.field(doc, "tables") orelse std.json.Value{ .object = empty_tables };
-    const tables_obj = if (tables_val == .object) tables_val.object else empty_tables;
+    if (tables_obj.count() != defs.len)
+        return errors.fail(.unsupported_format, "export contains unexpected tables for version {d}", .{version});
     if (profile) |id| {
-        const rows = tables_obj.get("profiles") orelse return errors.fail(.unsupported_format, "export is missing table profiles", .{});
-        if (rows != .array or rows.array.items.len != 1 or
-            !std.mem.eql(u8, jsonw.strField(rows.array.items[0], "id") orelse "", id) or
-            !std.mem.eql(u8, jsonw.strField(rows.array.items[0], "status") orelse "", "active"))
+        const rows = tables_obj.get("profiles").?.array.items;
+        if (rows.len != 1 or
+            !std.mem.eql(u8, jsonw.strField(rows[0], "id") orelse "", id) or
+            !std.mem.eql(u8, jsonw.strField(rows[0], "status") orelse "", "active"))
             return errors.fail(.scope_denied, "export does not match the active profile", .{});
-    }
-    for (canonical_tables) |def| {
-        if (!tables_obj.contains(def.name)) {
-            return errors.fail(.unsupported_format, "export is missing table {s}", .{def.name});
-        }
-    }
-    var kit = tables_obj.iterator();
-    while (kit.next()) |entry| {
-        const known = knownTable(entry.key_ptr.*);
-        if (!known) {
-            return errors.fail(.unsupported_format, "export contains unknown table {s}", .{entry.key_ptr.*});
-        }
     }
 
     try s.begin();
@@ -231,18 +226,12 @@ pub fn restoreFrom(s: *Store, a: std.mem.Allocator, io: std.Io, from: []const u8
         }
     }
     try s.db.exec("PRAGMA defer_foreign_keys = ON");
-    var counts: std.ArrayList(TableCount) = .empty;
-    for (canonical_tables) |def| {
+    const counts = try a.alloc(TableCount, defs.len);
+    for (defs, counts) |def, *count| {
+        const rows = tables_obj.get(def.name).?.array.items;
         const cols = try columnSet(s, a, def.name);
-        var n: i64 = 0;
-        if (tables_obj.get(def.name)) |rows_val| {
-            if (rows_val != .array) return errors.fail(.unsupported_format, "table {s} is not an array", .{def.name});
-            for (rows_val.array.items) |row| {
-                try insertExportRow(s, a, def.name, cols, row);
-                n += 1;
-            }
-        }
-        try counts.append(a, .{ .name = def.name, .count = n });
+        for (rows) |row| try insertExportRow(s, a, def.name, cols, row);
+        count.* = .{ .name = def.name, .count = @intCast(rows.len) };
     }
     const report = try check.runCheck(s, a, null);
     if (!report.ok) {
@@ -250,7 +239,8 @@ pub fn restoreFrom(s: *Store, a: std.mem.Allocator, io: std.Io, from: []const u8
         return errors.invalid("restored data failed validation: {s}", .{joined});
     }
     try s.commit();
-    return counts.items;
+    std.mem.sort(TableCount, counts, {}, lessCount);
+    return .{ .version = version, .tables = counts };
 }
 
 pub fn snapshot(s: *Store, a: std.mem.Allocator, io: std.Io, out: []const u8) ![]const u8 {

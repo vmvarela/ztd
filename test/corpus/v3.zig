@@ -1,6 +1,6 @@
 //! Port of v3_test.go: pins the acceptance surface of the v3 features —
 //! provenance, prepare packets, measurement, overrides, calendar assertions,
-//! decisions, learnings, output caps, the directory connector and export v2.
+//! decisions, learnings, output caps, the directory connector and export roundtrip.
 //! The Go file skips without ZTD_BIN; here the suite always runs.
 
 const std = @import("std");
@@ -901,12 +901,20 @@ fn directoryConnector(t: *T) !void {
     T.done(&r);
 }
 
-fn exportV2(t: *T) !void {
+fn writeExport(t: *T, r: *harness.Runner, name: []const u8, value: std.json.Value) ![]const u8 {
+    return r.write(name, try std.json.Stringify.valueAlloc(t.a, value, .{}));
+}
+
+fn exportRoundtrip(t: *T) !void {
     var r = try t.newInit();
     errdefer r.deinit();
 
     _ = try v3OK(t, try r.run(&.{ "capture", "--key", "x1", "exported capture" }));
     _ = try v3OK(t, try r.run(&.{ "doc", "put", "--kind", "knowledge", "--slug", "e/one", "--body", "portable body" }));
+    _ = try v3OK(t, try r.run(&.{ "goal", "set", "--key", "old", "--kind", "primary", "--start-on", "2025-01-01", "--statement", "Completed goal" }));
+    _ = try v3OK(t, try r.run(&.{ "goal", "complete", "--scope", "personal" }));
+    _ = try v3OK(t, try r.run(&.{ "goal", "set", "--key", "main", "--kind", "primary", "--start-on", "2026-01-01", "--statement", "Finish the release" }));
+    _ = try v3OK(t, try r.run(&.{ "goal", "set", "--key", "sub", "--kind", "subgoal", "--start-on", "2026-01-01", "--statement", "Ship documentation" }));
 
     const out = try r.path("export.json");
     const ex = try v3OK(t, try r.run(&.{ "export", "--out", out }));
@@ -927,41 +935,62 @@ fn exportV2(t: *T) !void {
         .integer => |i| i,
         else => return t.fail("export version is not a number", .{}),
     };
-    if (version_n != 2) return t.fail("export version {d}, want 2", .{version_n});
+    if (version_n != 3) return t.fail("export version {d}, want 3", .{version_n});
     const tables = try v3Obj(t, exp, "tables");
-    if (tables.get("links") == null) return t.fail("export lacks a links table", .{});
-    if (tables.get("knowledge_records") != null) return t.fail("v2 export still carries knowledge_records", .{});
-    const captures = tables.get("captures") orelse return t.fail("export lacks captures", .{});
-    if (captures != .array) return t.fail("captures table is not an array", .{});
-    const want_captures: f64 = @floatFromInt(captures.array.items.len);
-
+    if (tables.get("knowledge_records") != null) return t.fail("export carries knowledge_records", .{});
+    const canonical = try dbdump.dump(t.io, t.a, r.db, t.sys_tmp);
+    for (canonical.items) |table| {
+        const exported = tables.get(table.name) orelse return t.fail("export lacks table {s}", .{table.name});
+        if (exported != .array or exported.array.items.len != table.rows.items.len)
+            return t.fail("export table {s} has {d} rows, want {d}", .{ table.name, if (exported == .array) exported.array.items.len else 0, table.rows.items.len });
+    }
     var restore = try t.newRunner();
     errdefer restore.deinit();
     const rd = try v3Data(t, try v3OK(t, try restore.run(&.{ "restore", "--from", out })));
     const rt = try v3Obj(t, rd, "tables");
     const got = try v3Num(t, rt, "captures");
-    if (got != want_captures) return t.fail("restore counted {d} captures, want {d}", .{ got, want_captures });
+    if (got != 1) return t.fail("restore counted {d} captures, want 1", .{got});
     if (rt.get("links") == null) return t.fail("restore report lacks links", .{});
+    if ((try v3Num(t, rt, "goals")) != 3) return t.fail("restore did not count three goals", .{});
+    if (rd.get("warning") != null) return t.fail("v3 restore returned data.warning", .{});
+    const goal_show = try v3Data(t, try v3OK(t, try restore.run(&.{ "goal", "show" })));
+    if (!std.mem.eql(u8, try v3Str(t, goal_show, "statement"), "Finish the release")) return t.fail("primary goal did not round-trip", .{});
+    const roundtrip = try r.path("roundtrip.json");
+    _ = try v3OK(t, try restore.run(&.{ "export", "--out", roundtrip }));
+    const roundtrip_raw = std.Io.Dir.cwd().readFileAlloc(t.io, roundtrip, t.a, .limited(1 << 28)) catch |e|
+        return t.fail("read roundtrip export: {s}", .{@errorName(e)});
+    if (!std.mem.eql(u8, raw, roundtrip_raw)) return t.fail("restored export differs from source", .{});
+
+    var doc = parsed.value;
+    doc.object.getPtr("version").?.* = .{ .integer = 2 };
+    var rejection = try t.newRunner();
+    errdefer rejection.deinit();
+    const v2_full = try writeExport(t, &r, "v2_full.json", doc);
+    _ = try v3Fail(t, try rejection.run(&.{ "restore", "--from", v2_full }), "unsupported_format");
+    const tables_ptr = doc.object.getPtr("tables").?;
+    _ = tables_ptr.object.swapRemove("goals");
+    const v2_path = try writeExport(t, &r, "export_v2.json", doc);
+    var v2_restore = try t.newRunner();
+    errdefer v2_restore.deinit();
+    const v2_data = try v3Data(t, try v3OK(t, try v2_restore.run(&.{ "restore", "--from", v2_path })));
+    const warning = try v3Str(t, v2_data, "warning");
+    if (std.mem.indexOf(u8, warning, "goals") == null) return t.fail("v2 warning does not mention goals: {s}", .{warning});
+    if ((try v3Obj(t, v2_data, "tables")).get("goals") != null) return t.fail("v2 report includes goals", .{});
+    T.done(&v2_restore);
+    doc.object.getPtr("version").?.* = .{ .integer = 3 };
+    const missing_path = try writeExport(t, &r, "missing_goals.json", doc);
+    _ = try v3Fail(t, try rejection.run(&.{ "restore", "--from", missing_path }), "unsupported_format");
 
     // Version 1 exports are rejected on their version, not on their shape:
     // a complete v1 body (v2 tables minus links, plus knowledge_records) is
     // still refused before any row is read.
-    var v1_tables = std.json.ObjectMap.empty;
-    var table_it = tables.iterator();
-    while (table_it.next()) |entry| {
-        if (std.mem.eql(u8, entry.key_ptr.*, "links")) continue;
-        try v1_tables.put(t.a, entry.key_ptr.*, entry.value_ptr.*);
-    }
-    try v1_tables.put(t.a, "knowledge_records", .{ .array = std.json.Array.init(t.a) });
-    var v1_body = std.json.ObjectMap.empty;
-    try v1_body.put(t.a, "format", .{ .string = "ztd-export" });
-    try v1_body.put(t.a, "version", .{ .integer = 1 });
-    try v1_body.put(t.a, "tables", .{ .object = v1_tables });
-    const v1_path = try r.write("export_v1.json", try std.json.Stringify.valueAlloc(t.a, std.json.Value{ .object = v1_body }, .{}));
-    var v1_restore = try t.newRunner();
-    errdefer v1_restore.deinit();
-    _ = try v3Fail(t, try v1_restore.run(&.{ "restore", "--from", v1_path }), "unsupported_format");
-    T.done(&v1_restore);
+    doc.object.getPtr("version").?.* = .{ .integer = 1 };
+    const v1_tables = doc.object.getPtr("tables").?;
+    _ = v1_tables.object.swapRemove("links");
+    try v1_tables.object.put(t.a, "knowledge_records", .{ .array = std.json.Array.init(t.a) });
+    const v1_path = try writeExport(t, &r, "export_v1.json", doc);
+    _ = try v3Fail(t, try rejection.run(&.{ "restore", "--from", v1_path }), "unsupported_format");
+    T.done(&rejection);
 
     T.done(&restore);
     T.done(&r);
@@ -984,7 +1013,7 @@ const subtests = [_]Sub{
     .{ .name = "learn", .f = learn },
     .{ .name = "token_caps", .f = tokenCaps },
     .{ .name = "directory_connector", .f = directoryConnector },
-    .{ .name = "export_v2", .f = exportV2 },
+    .{ .name = "export_roundtrip", .f = exportRoundtrip },
 };
 
 /// Runs every v3 subtest; returns how many failed (0 on success).
@@ -1025,5 +1054,5 @@ pub fn run(
 }
 
 fn subtestNames() []const u8 {
-    return "provenance, prepare_packet, measurement, overrides, calendar_assertion, decisions, learn, token_caps, directory_connector, export_v2";
+    return "provenance, prepare_packet, measurement, overrides, calendar_assertion, decisions, learn, token_caps, directory_connector, export_roundtrip";
 }
