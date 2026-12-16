@@ -3,38 +3,48 @@
 ZTD is one local binary around one SQLite database per profile. The CLI and
 stdio MCP server use the same application layer.
 
-## Dependency direction
+## Source map
 
 ```
-src/main.zig ──> src/cli.zig ──> src/store/core.zig ──> src/domain.zig
-              └─> src/mcp.zig ──┘        │
-                                        ├─> src/store/store.zig (migrations, ids, history)
-                                        ├─> src/sqlite.zig (C bridge over the amalgamation)
-                                        ├─> src/timeutil.zig
-                                        ├─> src/errors.zig
-                                        └─> src/json.zig
+src/main.zig → cli.zig ┬→ cli/<command group>.zig ───┐
+                       └→ mcp.zig → mcp/tools.zig ──┴→ store/<capability>.zig
+                                                        └→ store/store.zig → sqlite.zig
 ```
 
-- `src/domain.zig` holds the entities and their JSON shapes. Nothing here knows
-  about SQL, flags or stdio.
-- `src/store/core.zig` is the use-case and persistence layer: it validates
-  preconditions, runs one transaction per intent, writes history and
-  idempotency records, and renders the same JSON the Go implementation did.
-- `src/store/store.zig` owns the connection, the migration runner (0001–0013,
-  each SQL plus an optional bounded assertion step) and the identifier
-  sequences.
-- `src/sqlite.zig` is the only place that touches the C API; the SQLite
-  amalgamation lives in `third_party/sqlite` and is compiled with FTS5 and
-  JSON1 into the binary.
-- `src/cli.zig` parses flags with the same semantics as Go's `flag` package and
-  renders the JSON envelope. `src/mcp.zig` is a thin stdio adapter: it embeds
-  the tool and prompt payloads, maps the same errors, and calls the same
-  `core` functions, so MCP is a second interface, not a second implementation.
-- `src/docs.zig` holds the document link graph and the lint report; `src/install.zig`
-  publishes the embedded bundles from `src/install_bundle/`.
-- `src/timeutil.zig` is the only place that reads the clock or the local
-  timezone (through libc); `src/json.zig` is the only place that escapes
-  strings, because the request hashes are computed over those exact bytes.
+For a behavior change, start in `src/store/`. Each capability owns validation,
+SQL and transaction boundaries. For example, `cli/sources.zig` and
+`mcp/tools.zig` both call `recordSourceReview` in `store/sources.zig`.
+
+| Behavior | CLI file under `src/cli/` | Files under `src/store/` |
+|---|---|---|
+| Profiles, scopes, contexts and projects | `setup.zig` | `registry.zig` |
+| Capture, process, move and trace | `tasks.zig` | `inbox.zig`, `work.zig`, `trace.zig` |
+| Goals, plans, focus and reviews | `planning.zig` | `planning.zig`, `focus.zig`, `reviews.zig`, `routines.zig` |
+| Documents and links | `documents.zig` | `documents.zig` |
+| Source reviews and directory scans | `sources.zig` | `sources.zig`, `directory.zig` |
+| Integrity, export and restore | `maintenance.zig` | `check.zig`, `backup.zig` |
+
+Within `src/`:
+
+- `cli/flags.zig` parses command flags. `cli/context.zig` opens the store,
+  resolves the binding and writes the CLI envelope.
+- `mcp.zig` owns stdio, sessions and cancellation. `mcp/tools.zig` maps tool
+  arguments and results. Tool schemas and prompts live in `mcp/assets/`.
+- `domain.zig` defines entities and their JSON shapes. `json.zig` handles
+  canonical encoding for request hashes. `compact.zig` bounds response sizes.
+- `store/history.zig` records events, links and idempotency results.
+  `store/records.zig` decodes rows and stored JSON. `store/store.zig` owns
+  connections, migrations and ID sequences. `sqlite.zig` wraps the vendored
+  SQLite amalgamation compiled with FTS5 and JSON1.
+- `docs.zig` builds the document graph and lint report. `install.zig` publishes
+  the assets that the root `install_assets.zig` embeds directly from
+  `method/templates/` and `integrations/opencode/skills/`.
+
+To trace `process_capture` through its tests, start in `src/store/inbox.zig`
+for validation and replay, `test/integration/mcp_tests.zig` for the stdio
+exchange and `test/corpus/golden/journey.json` for CLI and database expectations.
+Register new unit-test modules in `src/tests.zig` and integration cases in
+`test/integration/main.zig`.
 
 The Markdown legacy importer is not part of this tree: `migrate import|verify|
 documents` lives in the Go implementation kept at the `v2-go-final` tag and runs

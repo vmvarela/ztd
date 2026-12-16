@@ -3,7 +3,7 @@ const Io = std.Io;
 const errors = @import("errors.zig");
 const jsonw = @import("json.zig");
 const domain = @import("domain.zig");
-const core = @import("store/core.zig");
+const shared = @import("store/shared.zig");
 
 pub const Hint = struct { value: ?std.json.Value = null, json: []const u8, warning: []const u8 = "" };
 
@@ -37,7 +37,7 @@ pub fn resolve(
         var list = std.ArrayList([]const u8).empty;
         var it = std.mem.splitScalar(u8, v, ',');
         while (it.next()) |part| {
-            const t = core.trimmed(part);
+            const t = shared.trimmed(part);
             if (t.len == 0) return errors.invalid("ZTD_SCOPES must be a comma-separated list of scope ids, got \"{s}\"", .{v});
             try list.append(a, t);
         }
@@ -75,7 +75,7 @@ fn hintScope(v: std.json.Value, declared: []const domain.Scope) ?[]const u8 {
 fn hintString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const raw = obj.get(key) orelse return "";
     if (raw != .string) return null;
-    return core.trimmed(raw.string);
+    return shared.trimmed(raw.string);
 }
 
 fn covers(owned: []const []const u8, id: []const u8) bool {

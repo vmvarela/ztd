@@ -7,7 +7,9 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
-        "cmd",
+        "integrations",
+        "install_assets.zig",
+        "method",
         "src",
         "third_party",
     },

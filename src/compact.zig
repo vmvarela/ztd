@@ -1,9 +1,26 @@
 const std = @import("std");
 const json = @import("json.zig");
-const core = @import("store/core.zig");
+const shared = @import("store/shared.zig");
+const history = @import("store/history.zig");
+const inbox_store = @import("store/inbox.zig");
+const trace_store = @import("store/trace.zig");
 const domain = @import("domain.zig");
 
-pub fn inbox(a: std.mem.Allocator, capture: domain.Capture, stats: ?core.InboxStats) ![]const u8 {
+/// Byte caps for the token-economical reads (spec §3).
+const inbox_cap = 1024;
+pub const doc_search_cap = 2048;
+const source_review_cap = 1024;
+const inbox_excerpt = 280;
+const compact_capture_ids = 10;
+
+/// A copy of `cap` whose text is cut to `max` bytes on a character boundary.
+fn clipCapture(a: std.mem.Allocator, cap: domain.Capture, max: usize) !domain.Capture {
+    var out = cap;
+    out.original_text = try shared.clip(a, cap.original_text, max);
+    return out;
+}
+
+pub fn inbox(a: std.mem.Allocator, capture: domain.Capture, stats: ?inbox_store.InboxStats) ![]const u8 {
     var out = std.Io.Writer.Allocating.init(a);
     var shown = capture;
     var truncated = false;
@@ -24,13 +41,13 @@ pub fn inbox(a: std.mem.Allocator, capture: domain.Capture, stats: ?core.InboxSt
         }
         if (truncated) try root.boolean("truncated", true);
         try root.end();
-        if (truncated or out.written().len <= core.inbox_cap) return out.written();
-        shown = try core.clipCapture(a, capture, core.inbox_excerpt);
+        if (truncated or out.written().len <= inbox_cap) return out.written();
+        shown = try clipCapture(a, capture, inbox_excerpt);
         truncated = true;
     }
 }
 
-pub fn sourceReview(a: std.mem.Allocator, result: core.SourceReviewResult, full: bool) ![]const u8 {
+pub fn sourceReview(a: std.mem.Allocator, result: history.SourceReviewResult, full: bool) ![]const u8 {
     var out = std.Io.Writer.Allocating.init(a);
     var shown = result.captures.len;
     retry: while (true) {
@@ -41,8 +58,8 @@ pub fn sourceReview(a: std.mem.Allocator, result: core.SourceReviewResult, full:
             var item = try captures.obj();
             try capture.write(&item);
             try item.end();
-            if (!full and out.written().len > core.source_review_cap) {
-                shown = @min(core.compact_capture_ids, i);
+            if (!full and out.written().len > source_review_cap) {
+                shown = @min(compact_capture_ids, i);
                 continue :retry;
             }
         }
@@ -58,12 +75,12 @@ pub fn sourceReview(a: std.mem.Allocator, result: core.SourceReviewResult, full:
         try review.write(&obj);
         try obj.end();
         try root.end();
-        if (full or out.written().len <= core.source_review_cap or shown == 0) return out.written();
-        shown = @min(core.compact_capture_ids, shown - 1);
+        if (full or out.written().len <= source_review_cap or shown == 0) return out.written();
+        shown = @min(compact_capture_ids, shown - 1);
     }
 }
 
-pub fn trace(a: std.mem.Allocator, result: core.TraceResult) ![]const u8 {
+pub fn trace(a: std.mem.Allocator, result: trace_store.TraceResult) ![]const u8 {
     const cap = 1024;
     var out = std.Io.Writer.Allocating.init(a);
     var shown = result.edges.len;
@@ -102,7 +119,7 @@ test "compact trace counts omitted edges within the byte limit" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const edges: [40]core.TraceEdge = @splat(.{
+    const edges: [40]trace_store.TraceEdge = @splat(.{
         .relation = "from_capture",
         .from_type = "work_item",
         .from_id = "T-1",

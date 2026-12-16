@@ -100,24 +100,10 @@ Journey-level token reduction is measured against the Go baseline on the same fi
 
 ### Modules
 
-```
-src/main.zig       entrypoint, arg dispatch, exit codes
-src/cli.zig        command table, flag parsing, JSON/text output
-src/domain.zig     entities and their JSON shapes
-src/store/core.zig use cases, validation, SQL, history, idempotency
-src/store/store.zig SQLite binding, migrations, transactions, ID sequences
-src/sqlite.zig     C wrapper over the vendored amalgamation
-src/mcp.zig        JSON-RPC 2.0 stdio server, tool/prompt registry
-src/docs.zig       document link graph and lint
-src/install.zig    embedded asset bundles and the no-clobber publish
-src/trace logic    provenance read model (in store/core.zig)
-src/metrics logic  SQL-derived review measurement (in store/core.zig)
-src/timeutil.zig   local dates, timezones, ISO weeks, cadence math
-src/errors.zig     error families and the CLI envelope
-src/json.zig       canonical JSON writer and readers
-```
-
-Dependency direction: `main → cli → store/core → domain`, `store/core → store/store → sqlite`. There is no interface layer: the CLI and the MCP server call the same functions, and validation lives with the use case that owns it. The Markdown importer is not part of this binary; it runs from the `v2-go-final` Go build.
+The CLI and MCP server call the same capability functions in `src/store/`.
+Each use case owns its validation and transactions. See the
+[source map](architecture.md#source-map) for the module layout.
+The Markdown importer runs separately from the `v2-go-final` Go build.
 
 ### Build and dependencies
 
