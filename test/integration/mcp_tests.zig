@@ -244,7 +244,7 @@ pub fn testMCPStdioJourney(ctx: *Ctx) anyerror!void {
         "commit_plan",          "focus_start", "checkpoint",      "focus_finish",
         "record_review",        "find",        "read",            "sources",
         "record_source_review", "doc_search",  "doc_get",         "doc_related",
-        "doc_put",              "trace",
+        "doc_put",              "trace",       "status",
     };
     if (tools.len != want_tools.len)
         ctx.err("listed {d} tools, want {d}", .{ tools.len, want_tools.len });
@@ -255,6 +255,9 @@ pub fn testMCPStdioJourney(ctx: *Ctx) anyerror!void {
         }
         if (!have) ctx.err("tool \"{s}\" not listed", .{name});
     }
+
+    const override = try call(ctx, cs, "status", try mcp.obj(ctx.arena, &.{.{ "profile", mcp.val("other") }}));
+    if (!override.is_error) return ctx.fatal("status accepted a profile override", .{});
 
     // capture: structured content carries the durable identity.
     const capText = "write the quarterly report over mcp";

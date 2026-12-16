@@ -28,18 +28,43 @@ pub const migrations = [_]Migration{
     .{ .sql = @embedFile("migrations/0010_knowledge_links.sql"), .step = migrateKnowledge },
     .{ .sql = @embedFile("migrations/0011_review_metrics.sql") },
     .{ .sql = @embedFile("migrations/0012_capture_body_ref.sql") },
+    .{ .sql = @embedFile("migrations/0013_work_item_external_ref.sql") },
 };
 
 pub const Store = struct {
     db: sqlite.Db,
+    commit_guard: ?struct {
+        context: *anyopaque,
+        acquire: *const fn (*anyopaque) bool,
+        release: *const fn (*anyopaque) void,
+    } = null,
 
     /// Opens the database and applies every migration not yet in user_version.
     pub fn open(path: [:0]const u8) errors.Ztd!Store {
-        var db = try sqlite.Db.open(path);
-        errdefer db.close();
-        var s = Store{ .db = db };
+        return openProfile(path, null, true);
+    }
+
+    pub fn openProfile(path: [:0]const u8, profile: ?[]const u8, create: bool) errors.Ztd!Store {
+        var s = Store{ .db = try sqlite.Db.connect(path, create) };
+        errdefer s.close();
+        if (profile) |id| try s.requireProfile(id, create);
+        try s.db.configure();
         try s.bootstrap();
         return s;
+    }
+
+    pub fn requireProfile(self: *Store, id: []const u8, allow_empty: bool) errors.Ztd!void {
+        if (allow_empty and try self.userVersion() == 0) {
+            var tables = try self.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1");
+            defer tables.finalize();
+            if (!try tables.step()) return;
+        }
+        var q = try self.db.prepare("SELECT id, status FROM profiles LIMIT 2");
+        defer q.finalize();
+        if (try q.step()) {
+            if (std.mem.eql(u8, q.text(0), id) and std.mem.eql(u8, q.text(1), "active") and !try q.step()) return;
+        } else if (allow_empty) return;
+        return errors.fail(.scope_denied, "database does not match the active profile", .{});
     }
 
     pub fn close(self: *Store) void {
@@ -55,27 +80,20 @@ pub const Store = struct {
         return version;
     }
 
-    fn bootstrap(self: *Store) errors.Ztd!void {
+    fn migrationVersion(self: *Store) errors.Ztd!i64 {
         const version = try self.userVersion();
-        const highest: i64 = migrations.len;
-        if (version < 0) {
-            return errors.fail(.db_incompatible, "database schema version {d} is negative", .{version});
-        }
-        if (version > highest) {
-            return errors.fail(.db_incompatible, "database schema version {d} is newer than the highest supported version {d}", .{ version, highest });
-        }
-        if (version == highest) return;
+        if (version > migrations.len)
+            return errors.fail(.db_incompatible, "database schema version {d} is newer than the highest supported version {d}", .{ version, migrations.len });
+        return version;
+    }
+
+    fn bootstrap(self: *Store) errors.Ztd!void {
+        if (try self.migrationVersion() == migrations.len) return;
         while (true) {
             try self.db.begin();
             errdefer self.db.rollback();
-            const current = try self.userVersion();
-            if (current < 0) {
-                return errors.fail(.db_incompatible, "database schema version {d} is negative", .{current});
-            }
-            if (current > highest) {
-                return errors.fail(.db_incompatible, "database schema version {d} is newer than the highest supported version {d}", .{ current, highest });
-            }
-            if (current == highest) {
+            const current = try self.migrationVersion();
+            if (current == migrations.len) {
                 try self.db.commit();
                 return;
             }
@@ -116,6 +134,13 @@ pub const Store = struct {
     }
 
     pub fn commit(self: *Store) errors.Ztd!void {
+        if (self.commit_guard) |guard| {
+            if (!guard.acquire(guard.context)) {
+                self.db.rollback();
+                return errors.fail(.io_error, "request cancelled or workspace profile changed", .{});
+            }
+        }
+        defer if (self.commit_guard) |guard| guard.release(guard.context);
         self.db.commit() catch |e| {
             self.db.rollback();
             return e;
@@ -126,6 +151,27 @@ pub const Store = struct {
         self.db.rollback();
     }
 };
+
+test "commit guard rolls back when cancellation wins before commit" {
+    var s = try Store.open(":memory:");
+    defer s.close();
+    try s.db.exec("CREATE TABLE guarded (value INTEGER)");
+    const Guard = struct {
+        fn reject(_: *anyopaque) bool {
+            return false;
+        }
+        fn release(_: *anyopaque) void {}
+    };
+    var marker: u8 = 0;
+    s.commit_guard = .{ .context = &marker, .acquire = Guard.reject, .release = Guard.release };
+    try s.begin();
+    try s.db.exec("INSERT INTO guarded VALUES (1)");
+    try std.testing.expectError(error.Ztd, s.commit());
+    var count = try s.db.prepare("SELECT count(*) FROM guarded");
+    defer count.finalize();
+    try std.testing.expect(try count.step());
+    try std.testing.expectEqual(@as(i64, 0), count.int(0));
+}
 
 pub fn sha256hex(s: []const u8) [64]u8 {
     var digest: [32]u8 = undefined;
@@ -552,8 +598,8 @@ test "an existing v7 database upgrades in place with its rows" {
 
     var s = try Store.open(path);
     defer s.close();
-    try std.testing.expectEqual(@as(i64, 12), try s.userVersion());
-    try assertForeignKeys(&s, 12);
+    try std.testing.expectEqual(@as(i64, migrations.len), try s.userVersion());
+    try assertForeignKeys(&s, migrations.len);
 
     var q = try s.db.prepare("SELECT count(*) FROM captures WHERE id = 'C-20260101-001'");
     try std.testing.expect(try q.step());

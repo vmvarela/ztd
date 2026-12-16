@@ -185,22 +185,26 @@ pub const Ctx = struct {
         return self.runInCwd(home, tmp, db, args, cwd);
     }
 
+    pub fn runWorkspaceAt(self: *Ctx, home: []const u8, cwd: []const u8, args: []const []const u8) !Res {
+        const tmp = try self.tempDir("-workspace-tmp");
+        return self.runInCwd(home, tmp, "", args, cwd);
+    }
+
     pub fn runIn(self: *Ctx, home: []const u8, tmp: []const u8, db: []const u8, args: []const []const u8) !Res {
         return self.runInCwd(home, tmp, db, args, null);
     }
 
     fn runInCwd(self: *Ctx, home: []const u8, tmp: []const u8, db: []const u8, args: []const []const u8, cwd: ?[]const u8) !Res {
         const env = try self.childEnv(home, tmp);
-        const argv = try self.arena.alloc([]const u8, args.len + 4);
+        const flags: []const []const u8 = if (db.len == 0) &.{ "--workspace", "--json" } else &.{ "--json", "--db", db };
+        const argv = try self.arena.alloc([]const u8, args.len + flags.len + 1);
         // A relative binary path dies once the child changes directory.
         argv[0] = if (cwd != null)
             try Io.Dir.cwd().realPathFileAlloc(self.io, self.bin, self.arena)
         else
             self.bin;
-        argv[1] = "--json";
-        argv[2] = "--db";
-        argv[3] = db;
-        @memcpy(argv[4..], args);
+        @memcpy(argv[1 .. 1 + flags.len], flags);
+        @memcpy(argv[1 + flags.len ..], args);
 
         const result = std.process.run(self.arena, self.io, .{
             .argv = argv,

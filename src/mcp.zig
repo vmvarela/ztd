@@ -1,255 +1,371 @@
 //! MCP JSON-RPC 2.0 server over stdio.
-//!
-//! The tool and prompt catalogs are the Go SDK's own serialized `tools/list`
-//! and `prompts/list` payloads, embedded verbatim so the host sees exactly the
-//! same schemas and descriptions. Tool results are re-serialized with sorted
-//! object keys, which is what the Go SDK's map-based structuredContent emits.
 
 const std = @import("std");
 const Io = std.Io;
 const jsonw = @import("json.zig");
 const domain = @import("domain.zig");
 const core = @import("store/core.zig");
+const compact = @import("compact.zig");
 const store_mod = @import("store/store.zig");
 const errors = @import("errors.zig");
 const timeutil = @import("timeutil.zig");
 const version = @import("version.zig").version;
+const config = @import("config.zig");
+const transport = @import("mcp_transport.zig");
 
 const Store = store_mod.Store;
 
-const tools_default = @embedFile("mcp_assets/tools.json");
-const tools_delete = @embedFile("mcp_assets/tools_delete.json");
+const tools_default = std.mem.trimEnd(u8, @embedFile("mcp_assets/tools.json"), " \n\r\t");
+const tools_delete = tools_default[0 .. tools_default.len - 2] ++
+    "," ++ @embedFile("mcp_assets/delete_source.json") ++ "]}";
 const prompts_json = @embedFile("mcp_assets/prompts.json");
 const prompt_texts = @embedFile("mcp_assets/prompt_texts.json");
 
-const trace_cap = 1024;
 const max_doc_put_bytes = 512 << 10;
 
-pub fn serve(arena: std.mem.Allocator, io: Io, w: *Io.Writer, st: *Store, b: domain.Binding, allow_delete: bool) !void {
-    // A doc_put body of 512 KiB escapes to well over 1 MiB on the wire.
-    var in_buf: [4 << 20]u8 = undefined;
-    var in: Io.File.Reader = .init(.stdin(), io, &in_buf);
-    var tool_catalog: ?std.json.Value = null;
-    var prompt_catalog: ?std.json.Value = null;
+const max_line_bytes = 4 << 20;
+const profile_error = "workspace profile changed; MCP session invalidated";
+
+const Task = struct {
+    arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    params: ?std.json.Value = null,
+    kind: enum { request, parse_error, invalid_request } = .request,
+    id: ?std.json.Value = null,
+    method: []const u8 = "",
+    cancelled: bool = false,
+
+    fn parse(line: []const u8) Task {
+        var task = Task{};
+        const msg = std.json.parseFromSliceLeaky(std.json.Value, task.arena.allocator(), line, .{ .allocate = .alloc_always }) catch {
+            task.kind = .parse_error;
+            return task;
+        };
+        task.id = jsonw.field(msg, "id");
+        task.method = jsonw.strField(msg, "method") orelse {
+            task.kind = .invalid_request;
+            return task;
+        };
+        task.params = jsonw.field(msg, "params");
+        return task;
+    }
+
+    fn cancel(self: *Task, id: std.json.Value) bool {
+        if (!transport.sameId(self.id orelse return false, id)) return false;
+        self.cancelled = true;
+        return true;
+    }
+};
+
+const Server = struct {
+    io: Io,
+    out: *Io.Writer,
+    store: *Store,
+    binding: domain.Binding,
+    allow_delete: bool,
+    workspace_profile: ?[]const u8,
+    arena: std.mem.Allocator,
+    tools: ?std.json.Value = null,
+    prompts: ?std.json.Value = null,
+    mutex: Io.Mutex = .init,
+    wake: Io.Condition = .init,
+    queue: std.ArrayList(Task),
+    active: ?*Task = null,
+    input_closed: bool = false,
+    worker_error: ?anyerror = null,
+    invalidated: bool = false,
+};
+
+pub fn serve(
+    arena: std.mem.Allocator,
+    io: Io,
+    w: *Io.Writer,
+    st: *Store,
+    b: domain.Binding,
+    allow_delete: bool,
+    workspace_profile: ?[]const u8,
+) !void {
+    var pending: [16]Task = undefined;
+    var server = Server{
+        .arena = arena,
+        .queue = .initBuffer(&pending),
+        .io = io,
+        .out = w,
+        .store = st,
+        .binding = b,
+        .allow_delete = allow_delete,
+        .workspace_profile = workspace_profile,
+    };
+    st.commit_guard = .{ .context = &server, .acquire = commitGuardBegin, .release = commitGuardEnd };
+    defer st.commit_guard = null;
+    const in_buf = try arena.alloc(u8, max_line_bytes);
+    const worker = try std.Thread.spawn(.{}, workerMain, .{&server});
+    const result = readRequests(&server, in_buf);
+    lock(&server);
+    server.input_closed = true;
+    server.wake.signal(io);
+    unlock(&server);
+    worker.join();
+    if (server.worker_error) |err| return err;
+    return result;
+}
+
+fn readRequests(server: *Server, in_buf: []u8) !void {
+    var input: Io.File.Reader = .init(.stdin(), server.io, in_buf);
     while (true) {
-        // takeDelimiterExclusive is broken in 0.17.0; trim inclusive instead.
-        const raw = in.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
-            error.EndOfStream => break,
+        const line = input.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
+            error.EndOfStream => return,
             error.StreamTooLong => {
-                try sendError(w, null, -32600, "Request too large");
-                return error.StreamTooLong;
+                lock(server);
+                defer unlock(server);
+                try writeRpcError(server.arena, server.out, null, -32600, "Request too large");
+                try server.out.flush();
+                return err;
             },
             else => return err,
         };
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (line.len == 0) continue;
-        var req_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer req_state.deinit();
-        const req = req_state.allocator();
-        const parsed = std.json.parseFromSlice(std.json.Value, req, line, .{}) catch {
-            try sendError(w, null, -32700, "Parse error");
+        var task = Task.parse(line);
+        if (task.kind == .request and (task.id == null or std.mem.startsWith(u8, task.method, "notifications/"))) {
+            defer task.arena.deinit();
+            if (std.mem.eql(u8, task.method, "notifications/cancelled"))
+                handleCancellation(server, task.params);
+            continue;
+        }
+        lock(server);
+        defer unlock(server);
+        if (server.worker_error) |err| {
+            task.arena.deinit();
+            return err;
+        }
+        server.queue.appendBounded(task) catch {
+            defer task.arena.deinit();
+            try writeRpcError(task.arena.allocator(), server.out, task.id, -32000, "MCP request queue is full");
+            try server.out.flush();
             continue;
         };
-        const msg = switch (parsed.value) {
-            .object => |o| o,
-            else => {
-                try sendError(w, null, -32600, "Invalid Request");
-                continue;
-            },
-        };
-        const method = blk: {
-            const m = msg.get("method") orelse break :blk "";
-            break :blk switch (m) {
-                .string => |s| s,
-                else => "",
-            };
-        };
-        const id = msg.get("id");
-        const params: ?std.json.Value = msg.get("params");
-        if (std.mem.startsWith(u8, method, "notifications/")) continue;
-        if (id == null) continue;
-
-        if (std.mem.eql(u8, method, "initialize")) {
-            var requested: []const u8 = "2025-06-18";
-            if (params) |p| if (p == .object) {
-                if (p.object.get("protocolVersion")) |v| if (v == .string) {
-                    requested = v.string;
-                };
-            };
-            try header(w, id);
-            try w.writeAll(",\"result\":{\"capabilities\":{\"logging\":{},\"prompts\":{\"listChanged\":true},\"tools\":{\"listChanged\":true}},\"protocolVersion\":");
-            try jsonw.writeString(w, requested);
-            try w.writeAll(",\"serverInfo\":{\"name\":\"ztd\",\"version\":");
-            try jsonw.writeString(w, version);
-            try w.writeAll("}}}\n");
-            try w.flush();
-        } else if (std.mem.eql(u8, method, "ping")) {
-            try header(w, id);
-            try w.writeAll(",\"result\":{}}\n");
-            try w.flush();
-        } else if (std.mem.eql(u8, method, "tools/list")) {
-            try header(w, id);
-            try w.writeAll(",\"result\":");
-            try w.writeAll(if (allow_delete) tools_delete else tools_default);
-            try w.writeAll("}\n");
-            try w.flush();
-        } else if (std.mem.eql(u8, method, "prompts/list")) {
-            try header(w, id);
-            try w.writeAll(",\"result\":");
-            try w.writeAll(prompts_json);
-            try w.writeAll("}\n");
-            try w.flush();
-        } else if (std.mem.eql(u8, method, "prompts/get")) {
-            const name = blk: {
-                const p = params orelse break :blk "";
-                if (p != .object) break :blk "";
-                const nv = p.object.get("name") orelse break :blk "";
-                break :blk switch (nv) {
-                    .string => |s| s,
-                    else => "",
-                };
-            };
-            if (prompt_catalog == null) {
-                const texts = std.json.parseFromSlice(std.json.Value, arena, prompt_texts, .{}) catch
-                    return sendError(w, id, -32603, "prompt catalog is not available");
-                prompt_catalog = texts.value;
-            }
-            const found = switch (prompt_catalog.?) {
-                .object => |o| o.get(name),
-                else => null,
-            };
-            if (found) |v| {
-                try header(w, id);
-                try w.writeAll(",\"result\":");
-                try writeSorted(w, v);
-                try w.writeAll("}\n");
-                try w.flush();
-            } else {
-                const msg2 = try std.fmt.allocPrint(req, "unknown prompt \"{s}\"", .{name});
-                try sendError(w, id, -32602, msg2);
-            }
-        } else if (std.mem.eql(u8, method, "tools/call")) {
-            const p = params orelse {
-                try sendError(w, id, -32602, "missing params");
-                continue;
-            };
-            if (p != .object) {
-                try sendError(w, id, -32602, "invalid params");
-                continue;
-            }
-            const name = blk: {
-                const nv = p.object.get("name") orelse break :blk "";
-                break :blk switch (nv) {
-                    .string => |s| s,
-                    else => "",
-                };
-            };
-            const args = p.object.get("arguments");
-            if (tool_catalog == null) {
-                const catalog = try std.json.parseFromSlice(std.json.Value, arena, if (allow_delete) tools_delete else tools_default, .{});
-                tool_catalog = catalog.value;
-            }
-            const payload = callTool(req, io, st, b, allow_delete, tool_catalog.?, name, args) catch |err| {
-                if (err == error.Ztd) {
-                    // The Go server answered every out-of-scope refusal with the
-                    // same not_found, so a model cannot probe other scopes.
-                    const msg2 = if (errors.getFamily() == .scope_denied)
-                        "not_found: not found"
-                    else
-                        try std.fmt.allocPrint(req, "{s}: {s}", .{ errors.getFamily().text(), errors.detail() });
-                    try errorReply(w, id, msg2);
-                } else {
-                    const msg2 = try std.fmt.allocPrint(req, "io_error: {s}", .{@errorName(err)});
-                    try errorReply(w, id, msg2);
-                }
-                continue;
-            };
-            const sorted = try sortBytes(req, payload);
-            try resultReply(w, id, sorted);
-        } else {
-            try sendError(w, id, -32601, "Method not found");
-        }
+        server.wake.signal(server.io);
     }
 }
 
-/// Re-serializes a result payload with sorted object keys, as the Go SDK's
-/// map-based structuredContent does.
-fn sortBytes(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
-    const parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return raw;
-    var aw = Io.Writer.Allocating.init(a);
-    try writeSorted(&aw.writer, parsed.value);
-    return aw.written();
+fn handleCancellation(server: *Server, params: ?std.json.Value) void {
+    const id = jsonw.field(params orelse return, "requestId") orelse return;
+    lock(server);
+    defer unlock(server);
+    for (server.queue.items) |*task| if (task.cancel(id)) return;
+    const active = server.active orelse return;
+    if (active.cancel(id)) _ = @import("sqlite.zig").c.sqlite3_interrupt(server.store.db.handle);
 }
 
-fn header(w: *Io.Writer, id: ?std.json.Value) !void {
-    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
-    if (id) |v| try writeSorted(w, v) else try w.writeAll("null");
+fn workerMain(server: *Server) void {
+    lock(server);
+    defer unlock(server);
+    while (true) {
+        while (server.queue.items.len == 0) {
+            if (server.input_closed) return;
+            server.wake.waitUncancelable(server.io, &server.mutex);
+        }
+        var task = server.queue.orderedRemove(0);
+        defer task.arena.deinit();
+        if (task.cancelled) continue;
+        server.active = &task;
+        unlock(server);
+        const result = processTask(server, &task);
+        lock(server);
+        server.active = null;
+        result catch |err| {
+            server.worker_error = err;
+            for (server.queue.items) |*pending| pending.arena.deinit();
+            server.queue.clearRetainingCapacity();
+            return;
+        };
+    }
 }
 
-fn resultReply(w: *Io.Writer, id: ?std.json.Value, data: []const u8) !void {
-    try header(w, id);
-    try w.writeAll(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
-    try jsonw.writeString(w, data);
-    try w.writeAll("}],\"structuredContent\":");
-    try w.writeAll(data);
-    try w.writeAll("}}\n");
-    try w.flush();
+fn processTask(server: *Server, task: *Task) !void {
+    const a = task.arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    if (profileCheck(server)) try writeResponse(server, task, &out.writer);
+    const valid = profileCheck(server);
+    lock(server);
+    defer unlock(server);
+    if (task.cancelled) return;
+    if (valid) {
+        try server.out.writeAll(out.written());
+    } else {
+        try writeRpcError(a, server.out, task.id, -32000, profile_error);
+    }
+    try server.out.flush();
 }
 
-fn errorReply(w: *Io.Writer, id: ?std.json.Value, text: []const u8) !void {
-    try header(w, id);
-    try w.writeAll(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
-    try jsonw.writeString(w, text);
-    try w.writeAll("}],\"isError\":true}}\n");
-    try w.flush();
+fn writeResponse(server: *Server, task: *Task, w: *Io.Writer) !void {
+    const a = task.arena.allocator();
+    const params = task.params;
+    if (task.kind == .parse_error) return writeRpcError(a, w, task.id, -32700, "Parse error");
+    if (task.kind == .invalid_request) return writeRpcError(a, w, task.id, -32600, "Invalid Request");
+
+    if (std.mem.eql(u8, task.method, "initialize")) {
+        if (!transport.supportsProtocolVersion(argStr(params, "protocolVersion")))
+            return writeRpcError(a, w, task.id, -32602, "Unsupported protocol version; supported versions: " ++ transport.supported_protocol_version);
+        try header(a, w, task.id);
+        try w.writeAll(",\"result\":{\"capabilities\":{\"logging\":{},\"prompts\":{\"listChanged\":true},\"tools\":{\"listChanged\":true}},\"protocolVersion\":");
+        try jsonw.writeString(w, transport.supported_protocol_version);
+        try w.writeAll(",\"serverInfo\":{\"name\":\"ztd\",\"version\":");
+        try jsonw.writeString(w, version);
+        try w.writeAll("}}}\n");
+    } else if (std.mem.eql(u8, task.method, "ping")) {
+        try header(a, w, task.id);
+        try w.writeAll(",\"result\":{}}\n");
+    } else if (std.mem.eql(u8, task.method, "tools/list")) {
+        try header(a, w, task.id);
+        try w.writeAll(",\"result\":");
+        try w.writeAll(if (server.allow_delete) tools_delete else tools_default);
+        try w.writeAll("}\n");
+    } else if (std.mem.eql(u8, task.method, "prompts/list")) {
+        try header(a, w, task.id);
+        try w.writeAll(",\"result\":");
+        try w.writeAll(prompts_json);
+        try w.writeAll("}\n");
+    } else if (std.mem.eql(u8, task.method, "prompts/get")) {
+        const name = argStr(params, "name");
+        if (server.prompts == null)
+            server.prompts = std.json.parseFromSliceLeaky(std.json.Value, server.arena, prompt_texts, .{}) catch
+                return writeRpcError(a, w, task.id, -32603, "prompt catalog is not available");
+        const prompt = jsonw.field(server.prompts.?, name) orelse {
+            const text = try std.fmt.allocPrint(a, "unknown prompt \"{s}\"", .{name});
+            return writeRpcError(a, w, task.id, -32602, text);
+        };
+        try header(a, w, task.id);
+        try w.writeAll(",\"result\":");
+        try jsonw.writeValue(a, w, prompt);
+        try w.writeAll("}\n");
+    } else if (std.mem.eql(u8, task.method, "tools/call")) {
+        const p = params orelse return writeRpcError(a, w, task.id, -32602, "missing params");
+        if (p != .object) return writeRpcError(a, w, task.id, -32602, "invalid params");
+        const name = argStr(p, "name");
+        const args = switch (p.object.get("arguments") orelse std.json.Value.null) {
+            .null => null,
+            else => |value| value,
+        };
+        if (server.tools == null)
+            server.tools = try std.json.parseFromSliceLeaky(std.json.Value, server.arena, if (server.allow_delete) tools_delete else tools_default, .{});
+        try header(a, w, task.id);
+        try w.writeAll(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
+        const payload = callTool(a, server.io, server.store, server.binding, server.allow_delete, server.tools.?, name, args) catch |err| {
+            const text = if (err == error.Ztd)
+                (if (errors.getFamily() == .scope_denied)
+                    "not_found: not found"
+                else
+                    try std.fmt.allocPrint(a, "{s}: {s}", .{ errors.getFamily().text(), errors.detail() }))
+            else
+                try std.fmt.allocPrint(a, "io_error: {s}", .{@errorName(err)});
+            try jsonw.writeString(w, text);
+            return w.writeAll("}],\"isError\":true}}\n");
+        };
+        const sorted = try sortBytes(a, payload);
+        try jsonw.writeString(w, sorted);
+        try w.writeAll("}],\"structuredContent\":");
+        try w.writeAll(sorted);
+        try w.writeAll("}}\n");
+    } else {
+        try writeRpcError(a, w, task.id, -32601, "Method not found");
+    }
 }
 
-fn sendError(w: *Io.Writer, id: ?std.json.Value, code: i64, message: []const u8) !void {
-    try header(w, id);
+fn commitGuardBegin(raw: *anyopaque) bool {
+    const server: *Server = @ptrCast(@alignCast(raw));
+    if (!profileCheck(server)) return false;
+    lock(server);
+    if (server.active.?.cancelled) {
+        unlock(server);
+        return false;
+    }
+    return true;
+}
+
+fn commitGuardEnd(raw: *anyopaque) void {
+    const server: *Server = @ptrCast(@alignCast(raw));
+    unlock(server);
+}
+
+fn profileCheck(server: *Server) bool {
+    const profile = server.workspace_profile orelse return true;
+    if (server.invalidated) return false;
+    config.check(server.io, profile) catch {
+        server.invalidated = true;
+        return false;
+    };
+    return true;
+}
+
+fn writeRpcError(a: std.mem.Allocator, w: *Io.Writer, id: ?std.json.Value, code: i64, message: []const u8) !void {
+    try header(a, w, id);
     try w.writeAll(",\"error\":{\"code\":");
     try w.print("{d}", .{code});
     try w.writeAll(",\"message\":");
     try jsonw.writeString(w, message);
     try w.writeAll("}}\n");
-    try w.flush();
 }
 
-/// Compact JSON with object keys sorted, matching Go's map marshaling.
-fn writeSorted(w: *Io.Writer, v: std.json.Value) !void {
-    switch (v) {
-        .null => try w.writeAll("null"),
-        .bool => |b| try w.writeAll(if (b) "true" else "false"),
-        .integer => |n| try w.print("{d}", .{n}),
-        .float => |f| try jsonw.writeFloat(w, f),
-        .number_string => |s| try w.writeAll(s),
-        .string => |s| try jsonw.writeString(w, s),
-        .array => |arr| {
-            try w.writeByte('[');
-            for (arr.items, 0..) |item, i| {
-                if (i > 0) try w.writeByte(',');
-                try writeSorted(w, item);
-            }
-            try w.writeByte(']');
-        },
-        .object => |o| {
-            try w.writeByte('{');
-            const keys = o.keys();
-            const sorted = try std.heap.page_allocator.dupe([]const u8, keys);
-            defer std.heap.page_allocator.free(sorted);
-            std.mem.sort([]const u8, sorted, {}, lessKey);
-            for (sorted, 0..) |k, i| {
-                if (i > 0) try w.writeByte(',');
-                try jsonw.writeString(w, k);
-                try w.writeByte(':');
-                try writeSorted(w, o.get(k).?);
-            }
-            try w.writeByte('}');
-        },
-    }
+fn lock(server: *Server) void {
+    server.mutex.lockUncancelable(server.io);
 }
 
-fn lessKey(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
+fn unlock(server: *Server) void {
+    server.mutex.unlock(server.io);
+}
+
+test "MCP cancellation matches JSON IDs and suppresses the active response" {
+    var store = try Store.open(":memory:");
+    defer store.close();
+    var output: [128]u8 = undefined;
+    var writer = Io.Writer.fixed(&output);
+    var pending: [1]Task = undefined;
+    var server = Server{
+        .arena = std.testing.allocator,
+        .queue = .initBuffer(&pending),
+        .io = std.testing.io,
+        .out = &writer,
+        .store = &store,
+        .binding = undefined,
+        .allow_delete = false,
+        .workspace_profile = null,
+    };
+
+    var request_line = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}".*;
+    try server.queue.appendBounded(Task.parse(&request_line));
+    const queued = &server.queue.items[0];
+    defer queued.arena.deinit();
+    @memset(&request_line, 'x');
+    try std.testing.expectEqualStrings("ping", queued.method);
+    var string_cancel = Task.parse("{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"7\"}}");
+    defer string_cancel.arena.deinit();
+    handleCancellation(&server, string_cancel.params);
+    try std.testing.expect(!queued.cancelled);
+    var numeric_cancel = Task.parse("{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}");
+    defer numeric_cancel.arena.deinit();
+    handleCancellation(&server, numeric_cancel.params);
+    try std.testing.expect(queued.cancelled);
+
+    var active = Task.parse("{\"id\":\"7\",\"method\":\"ping\"}");
+    defer active.arena.deinit();
+    server.active = &active;
+    handleCancellation(&server, string_cancel.params);
+    try std.testing.expect(active.cancelled);
+    try processTask(&server, &active);
+    try std.testing.expectEqual(@as(usize, 0), writer.buffered().len);
+}
+
+/// Re-serializes a result payload with sorted object keys, as the Go SDK's
+/// map-based structuredContent does.
+fn sortBytes(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch return raw;
+    var aw = Io.Writer.Allocating.init(a);
+    try jsonw.writeValue(a, &aw.writer, parsed);
+    return aw.written();
+}
+
+fn header(a: std.mem.Allocator, w: *Io.Writer, id: ?std.json.Value) !void {
+    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+    try jsonw.writeValue(a, w, id orelse .null);
 }
 
 // ---------------------------------------------------------------- arguments
@@ -293,6 +409,13 @@ fn argArr(args: ?std.json.Value, name: []const u8) ?[]std.json.Value {
     return jsonw.arrField(a, name);
 }
 
+fn argStrings(a: std.mem.Allocator, args: ?std.json.Value, name: []const u8) ![]const []const u8 {
+    const raw = argArr(args, name) orelse return &.{};
+    const values = try a.alloc([]const u8, raw.len);
+    for (raw, values) |item, *value| value.* = if (item == .string) item.string else "";
+    return values;
+}
+
 fn parseItems(a: std.mem.Allocator, v: ?std.json.Value) ![]const domain.SourceItem {
     const items = argArr(v, "items") orelse return &.{};
     const out = try a.alloc(domain.SourceItem, items.len);
@@ -323,6 +446,11 @@ fn callTool(
 ) ![]const u8 {
     const now = timeutil.now(io);
     try validateToolArgs(catalog, name, args);
+    if (std.mem.eql(u8, name, "status")) return std.json.Stringify.valueAlloc(arena, .{
+        .profile = b.profile,
+        .actor = b.actor,
+        .effective_scopes = b.scopes,
+    }, .{});
     if (std.mem.eql(u8, name, "capture")) return try toolCapture(arena, st, b, args, now);
     if (std.mem.eql(u8, name, "inbox_next")) return try toolInboxNext(arena, st, b, now);
     if (std.mem.eql(u8, name, "process_capture")) return try toolProcess(arena, st, b, args, now);
@@ -361,7 +489,7 @@ fn validateToolArgs(root: std.json.Value, name: []const u8, args: ?std.json.Valu
         const props = jsonw.field(schema, "properties");
 
         if (args) |given| {
-            if (given != .object) return;
+            if (given != .object) return errors.invalid("tool arguments must be an object", .{});
             if (props) |p| {
                 if (p == .object) {
                     const closed = jsonw.boolField(schema, "additionalProperties") orelse true;
@@ -404,56 +532,28 @@ fn toolCapture(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.j
         }
         return err;
     };
-    var aw = Io.Writer.Allocating.init(a);
-    var o = try jsonw.Obj.init(&aw.writer);
-    try cap.write(&o);
-    try o.end();
-    return aw.written();
+    return jsonw.encodeObject(a, cap);
 }
 
 fn toolInboxNext(a: std.mem.Allocator, st: *Store, b: domain.Binding, now: timeutil.Timestamp) ![]const u8 {
     const cap = try core.inboxNext(st, a, b, now);
     const stats = try core.inboxStats(st, a, b, now);
-    var aw = Io.Writer.Allocating.init(a);
-    var o = try jsonw.Obj.init(&aw.writer);
-    var c = try o.obj("capture");
-    try cap.write(&c);
-    try c.end();
-    var s = try o.obj("stats");
-    try s.int("pending", stats.pending);
-    try s.int("due", stats.due);
-    try s.int("remaining", stats.remaining);
-    try s.end();
-    try o.end();
-    if (aw.written().len <= core.inbox_cap) return aw.written();
-    // Over the byte cap: excerpt plus an explicit truncation marker.
-    var aw2 = Io.Writer.Allocating.init(a);
-    var o2 = try jsonw.Obj.init(&aw2.writer);
-    var c2 = try o2.obj("capture");
-    const short = try core.clipCapture(a, cap, core.inbox_excerpt);
-    try short.write(&c2);
-    try c2.end();
-    var s2 = try o2.obj("stats");
-    try s2.int("pending", stats.pending);
-    try s2.int("due", stats.due);
-    try s2.int("remaining", stats.remaining);
-    try s2.end();
-    try o2.boolean("truncated", true);
-    try o2.end();
-    return aw2.written();
+    return compact.inbox(a, cap, stats);
 }
 
 fn toolProcess(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.json.Value, now: timeutil.Timestamp) ![]const u8 {
-    var outcome = domain.Outcome{ .kind = try core.dup(a, argStr(args, "outcome")) };
-    if (argArr(args, "titles")) |titles| {
-        const list = try a.alloc([]const u8, titles.len);
-        for (titles, 0..) |t, i| list[i] = switch (t) {
-            .string => |s| try core.dup(a, s),
-            else => "",
-        };
-        outcome.titles = list;
-    }
+    var outcome = domain.Outcome{
+        .kind = argStr(args, "outcome"),
+        .titles = try argStrings(a, args, "titles"),
+    };
     outcome.project_id = try optArg(a, args, "project_id");
+    if (args) |value| {
+        if (jsonw.field(value, "external_ref")) |raw_ref| {
+            const ref = std.json.parseFromValue(domain.ExternalRef, a, raw_ref, .{}) catch
+                return errors.invalid("external_ref must be an object with valid provider, id and HTTPS url", .{});
+            outcome.external_ref = ref.value;
+        }
+    }
     outcome.area_id = try optArg(a, args, "area_id");
     outcome.context_id = try optArg(a, args, "context_id");
     outcome.waiting_on = (try optArg(a, args, "waiting_on")) orelse "";
@@ -494,11 +594,7 @@ fn toolPrepare(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.j
         return core.preparePacket(st, a, b, try core.dup(a, argStr(args, "date")), now);
     }
     const brief = try core.prepare(st, a, b, try core.dup(a, argStr(args, "date")), now, false);
-    var aw = Io.Writer.Allocating.init(a);
-    var o = try jsonw.Obj.init(&aw.writer);
-    try brief.write(&o);
-    try o.end();
-    return aw.written();
+    return jsonw.encodeObject(a, brief);
 }
 
 fn toolCommitPlan(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.json.Value, now: timeutil.Timestamp) ![]const u8 {
@@ -523,11 +619,7 @@ fn toolCommitPlan(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?st
         .override_id = try core.dup(a, argStr(args, "override_id")),
         .items = items,
     }, (try optArg(a, args, "decision")) orelse "", now);
-    var aw = Io.Writer.Allocating.init(a);
-    var o = try jsonw.Obj.init(&aw.writer);
-    try plan.write(&o);
-    try o.end();
-    return aw.written();
+    return jsonw.encodeObject(a, plan);
 }
 
 fn toolFocusStart(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.json.Value, now: timeutil.Timestamp) ![]const u8 {
@@ -555,29 +647,16 @@ fn toolFocusStart(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?st
 }
 
 fn toolCheckpoint(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.json.Value, now: timeutil.Timestamp) ![]const u8 {
-    var evidence: []const []const u8 = &.{};
-    if (argArr(args, "evidence")) |raw| {
-        const list = try a.alloc([]const u8, raw.len);
-        for (raw, 0..) |item, i| list[i] = switch (item) {
-            .string => |s| try core.dup(a, s),
-            else => "",
-        };
-        evidence = list;
-    }
     const cp = try core.recordCheckpoint(st, a, .{
         .binding = b,
         .key = try core.dup(a, argStr(args, "idempotency_key")),
         .item = try core.dup(a, argStr(args, "work_item_id")),
         .result = try core.dup(a, argStr(args, "result")),
-        .evidence = evidence,
+        .evidence = try argStrings(a, args, "evidence"),
         .uncertain = try core.dup(a, argStr(args, "uncertainties")),
         .next_action = try core.dup(a, argStr(args, "next_action")),
     }, now);
-    var aw = Io.Writer.Allocating.init(a);
-    var o = try jsonw.Obj.init(&aw.writer);
-    try cp.write(&o);
-    try o.end();
-    return aw.written();
+    return jsonw.encodeObject(a, cp);
 }
 
 fn toolFocusFinish(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.json.Value, now: timeutil.Timestamp) ![]const u8 {
@@ -587,11 +666,7 @@ fn toolFocusFinish(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?s
         .focus = try core.dup(a, argStr(args, "focus_id")),
         .outcome = try core.dup(a, argStr(args, "outcome")),
     }, now);
-    var aw = Io.Writer.Allocating.init(a);
-    var o = try jsonw.Obj.init(&aw.writer);
-    try f.write(&o);
-    try o.end();
-    return aw.written();
+    return jsonw.encodeObject(a, f);
 }
 
 fn toolReview(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.json.Value, now: timeutil.Timestamp) ![]const u8 {
@@ -604,11 +679,7 @@ fn toolReview(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.js
         .coverage = try core.dup(a, argStr(args, "coverage")),
         .complete = argOptBool(args, "complete") orelse true,
     }, argOptBool(args, "derive") orelse false, "", now);
-    var aw = Io.Writer.Allocating.init(a);
-    var o = try jsonw.Obj.init(&aw.writer);
-    try r.write(&o);
-    try o.end();
-    return aw.written();
+    return jsonw.encodeObject(a, r);
 }
 
 fn toolSources(a: std.mem.Allocator, st: *Store, b: domain.Binding) ![]const u8 {
@@ -641,41 +712,7 @@ fn toolSourceReview(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?
         .retrieval = try domain.SourceRetrieval.fromValue(a, args),
         .items = try parseItems(a, args),
     }, now);
-    var full_aw = Io.Writer.Allocating.init(a);
-    try renderSourceReview(&full_aw.writer, res, res.captures.len);
-    if (full_aw.written().len <= core.source_review_cap) return full_aw.written();
-    var shown = @min(core.compact_capture_ids, res.captures.len);
-    while (true) {
-        var aw = Io.Writer.Allocating.init(a);
-        try renderSourceReview(&aw.writer, res, shown);
-        if (aw.written().len <= core.source_review_cap or shown == 0) return aw.written();
-        shown -= 1;
-    }
-}
-
-/// The MCP shape orders `review` before `captures`. `shown` is the exact count.
-fn renderSourceReview(w: *Io.Writer, res: core.SourceReviewResult, shown: usize) !void {
-    var o = try jsonw.Obj.init(w);
-    var r = try o.obj("review");
-    var view = res.review;
-    if (shown < res.captures.len) {
-        if (res.review.capture_ids) |ids| {
-            if (ids.len > shown) {
-                view.capture_ids = ids[0..shown];
-                view.omitted = ids.len - shown;
-            }
-        }
-    }
-    try view.write(&r);
-    try r.end();
-    var arr = try o.arr("captures");
-    for (res.captures[0..shown]) |cap| {
-        var item = try arr.obj();
-        try cap.write(&item);
-        try item.end();
-    }
-    try arr.end();
-    try o.end();
+    return compact.sourceReview(a, res, false);
 }
 
 fn toolFind(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.json.Value) ![]const u8 {
@@ -822,11 +859,7 @@ fn docScope(args: ?std.json.Value) ![]const u8 {
 
 fn toolDocGet(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.json.Value) ![]const u8 {
     const d = try core.getDocument(st, a, b, try core.dup(a, argStr(args, "kind")), try core.dup(a, argStr(args, "slug")), try docScope(args));
-    var aw = Io.Writer.Allocating.init(a);
-    var o = try jsonw.Obj.init(&aw.writer);
-    try d.write(&o);
-    try o.end();
-    return aw.written();
+    return jsonw.encodeObject(a, d);
 }
 
 fn toolDocRelated(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.json.Value) ![]const u8 {
@@ -858,40 +891,7 @@ fn optionsArg(a: std.mem.Allocator, args: ?std.json.Value) ![]const u8 {
 fn toolTrace(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.json.Value) ![]const u8 {
     const id = argStr(args, "id");
     const t = core.traceEntity(st, a, b, id) catch |err| return readError(err);
-    var edges = t.edges;
-    var omitted: i64 = 0;
-    var data = try renderTrace(a, t, edges, omitted);
-    while (data.len > trace_cap and edges.len > 0) {
-        edges = edges[0 .. edges.len - 1];
-        omitted += 1;
-        data = try renderTrace(a, t, edges, omitted);
-    }
-    return data;
-}
-
-fn renderTrace(a: std.mem.Allocator, t: core.TraceResult, edges: []const core.TraceEdge, omitted: i64) ![]const u8 {
-    var aw = Io.Writer.Allocating.init(a);
-    var o = try jsonw.Obj.init(&aw.writer);
-    try o.str("id", t.id);
-    try o.str("kind", t.kind);
-    if (t.label.len > 0) try o.str("label", t.label);
-    var arr = try o.arr("edges");
-    for (edges) |e| {
-        var item = try arr.obj();
-        try item.str("relation", e.relation);
-        try item.str("from_type", e.from_type);
-        try item.str("from_id", e.from_id);
-        try item.str("to_type", e.to_type);
-        try item.str("to_id", e.to_id);
-        try item.end();
-    }
-    try arr.end();
-    if (omitted > 0) {
-        try o.int("omitted", omitted);
-        try o.boolean("truncated", true);
-    }
-    try o.end();
-    return aw.written();
+    return compact.trace(a, t);
 }
 
 fn toolDocPut(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.json.Value, now: timeutil.Timestamp) ![]const u8 {
@@ -904,15 +904,6 @@ fn toolDocPut(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.js
     const body = argStr(args, "body");
     if (slug.len + title.len + body.len > max_doc_put_bytes) {
         return errors.invalid("combined slug, title and body exceed {d} bytes", .{max_doc_put_bytes});
-    }
-    var evidence: []const []const u8 = &.{};
-    if (argArr(args, "evidence")) |raw| {
-        const list = try a.alloc([]const u8, raw.len);
-        for (raw, 0..) |item, i| list[i] = switch (item) {
-            .string => |v| try core.dup(a, v),
-            else => "",
-        };
-        evidence = list;
     }
     const d = try core.putDocument(st, a, .{
         .binding = b,
@@ -927,13 +918,9 @@ fn toolDocPut(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.js
         .record_kind = (try optArg(a, args, "record_kind")) orelse "",
         .rationale = (try optArg(a, args, "rationale")) orelse "",
         .options_json = try optionsArg(a, args),
-        .evidence = evidence,
+        .evidence = try argStrings(a, args, "evidence"),
     }, now);
-    var aw = Io.Writer.Allocating.init(a);
-    var o = try jsonw.Obj.init(&aw.writer);
-    try d.write(&o);
-    try o.end();
-    return aw.written();
+    return jsonw.encodeObject(a, d);
 }
 
 fn toolDeleteSource(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.json.Value, now: timeutil.Timestamp) ![]const u8 {
@@ -956,7 +943,6 @@ fn toolDeleteSource(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?
 }
 
 test "the delete bundle is the default bundle plus delete_source" {
-    // Two hand-maintained files drift; this is the check that catches it.
     const a = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
