@@ -709,7 +709,7 @@ fn toolSourceReview(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?
         .batch_id = try core.dup(a, argStr(args, "batch_id")),
         .key = try core.dup(a, argStr(args, "idempotency_key")),
         .result_kind = kind,
-        .retrieval = try domain.SourceRetrieval.fromValue(a, args),
+        .retrieval = try domain.SourceRetrieval.fromValue(a, jsonw.field(args orelse .null, "retrieval")),
         .items = try parseItems(a, args),
     }, now);
     return compact.sourceReview(a, res, false);
@@ -940,6 +940,27 @@ fn toolDeleteSource(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?
     try inner.end();
     try o.end();
     return aw.written();
+}
+
+test "each MCP source schema declares every field the source writer can emit" {
+    const catalog = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, tools_delete, .{});
+    defer catalog.deinit();
+    var checked: usize = 0;
+    for (jsonw.arrField(catalog.value, "tools").?) |tool| {
+        const output = jsonw.field(tool, "outputSchema") orelse continue;
+        const variants = jsonw.arrField(output, "oneOf") orelse &.{output};
+        for (variants) |variant| {
+            const props = jsonw.field(variant, "properties") orelse continue;
+            const source = if (std.mem.eql(u8, argStr(tool, "name"), "delete_source"))
+                jsonw.field(props, "source").?
+            else
+                jsonw.field(jsonw.field(props, "sources") orelse continue, "items").?;
+            const fields = jsonw.field(source, "properties").?;
+            for (domain.source_specs) |spec| try std.testing.expect(fields.object.contains(spec.json));
+            checked += 1;
+        }
+    }
+    try std.testing.expectEqual(3, checked);
 }
 
 test "the delete bundle is the default bundle plus delete_source" {

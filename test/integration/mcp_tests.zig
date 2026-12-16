@@ -80,6 +80,8 @@ const SourceView = struct {
     kind: []const u8 = "",
     connector: []const u8 = "",
     coverage: []const u8 = "",
+    cursor: []const u8 = "",
+    reported_cursor: []const u8 = "",
 };
 
 const SourcesEnv = struct {
@@ -613,6 +615,18 @@ fn checkpointHas(res: ToolResult, id: []const u8, want_result: ?[]const u8, want
 
 // ----------------------------------------------------------- TestMCPSourceFlow
 
+fn reportWindow(ctx: *Ctx, truncated: bool, failures: []const json.Value) !json.Value {
+    return mcp.obj(ctx.arena, &.{
+        .{ "window", mcp.val("2026-11-20") },
+        .{ "cursor", mcp.val("page-2") },
+        .{ "requested_limit", mcp.num(50) },
+        .{ "provider_returned_limit", mcp.num(1) },
+        .{ "complete_window", mcp.boolean(!truncated and failures.len == 0) },
+        .{ "truncated", mcp.boolean(truncated) },
+        .{ "failures", try mcp.arr(ctx.arena, failures) },
+    });
+}
+
 /// Covers the source boundary end to end: register through the CLI, list it,
 /// record a reported batch that becomes a pending capture, replay the same
 /// key without duplicating, and refuse an observed claim.
@@ -645,19 +659,11 @@ pub fn testMCPSourceFlow(ctx: *Ctx) anyerror!void {
 
     // Record one reported item; it becomes a pending capture.
     const itemText = "renew the parking permit before the trip";
-    const batchArgs = try mcp.obj(ctx.arena, &.{
+    var batchArgs = try mcp.obj(ctx.arena, &.{
         .{ "source_id", mcp.val("notes-dir") },
         .{ "batch_id", mcp.val("batch-1") },
         .{ "idempotency_key", mcp.val("mcp-source-1") },
-        .{ "retrieval", try mcp.obj(ctx.arena, &.{
-            .{ "window", mcp.val("2026-11-20") },
-            .{ "cursor", mcp.val("") },
-            .{ "requested_limit", mcp.num(50) },
-            .{ "provider_returned_limit", mcp.num(1) },
-            .{ "complete_window", mcp.boolean(true) },
-            .{ "truncated", mcp.boolean(false) },
-            .{ "failures", try mcp.arr(ctx.arena, &.{}) },
-        }) },
+        .{ "retrieval", try reportWindow(ctx, false, &.{}) },
         .{ "items", try mcp.arr(ctx.arena, &.{try mcp.obj(ctx.arena, &.{
             .{ "external_id", mcp.val("note-001") },
             .{ "external_revision", mcp.val("1") },
@@ -691,6 +697,23 @@ pub fn testMCPSourceFlow(ctx: *Ctx) anyerror!void {
     if (retryEnv.captures.len != 1 or !std.mem.eql(u8, retryEnv.captures[0].id, batchCap.id))
         return ctx.fatal("retry captures = {s}, want the original {s} only", .{ scJSON(retryRes), batchCap.id });
 
+    const registry = try scDecode(ctx, SourcesEnv, "sources", try call(ctx, cs, "sources", null));
+    if (registry.sources.len != 1 or registry.sources[0].cursor.len != 0 or
+        !std.mem.eql(u8, registry.sources[0].reported_cursor, "page-2"))
+        return ctx.fatal("a reported batch must advance only the reported cursor", .{});
+
+    const file = try std.fmt.allocPrint(ctx.arena, "{s}/batch.json", .{try ctx.tempDir("-batch")});
+    try ctx.writeFile(file, harness.dump(ctx.arena, batchArgs));
+    const cli = try ctx.wantOK(try ctx.run(db, &.{ "source", "review", "--file", file }), "source review");
+    const replay = try ctx.decode(SourceReviewEnv, cli);
+    if (!std.mem.eql(u8, replay.review.id, reviewEnv.review.id))
+        return ctx.fatal("CLI did not replay the MCP batch", .{});
+
+    _ = batchArgs.object.orderedRemove("retrieval");
+    const conflict = try call(ctx, cs, "record_source_review", batchArgs);
+    if (!conflict.is_error or !contains(conflict.text, "idempotency_conflict"))
+        return ctx.fatal("changed retrieval should conflict with the original batch: {s}", .{conflict.text});
+
     // The captured item shows up in the inbox as the oldest pending capture.
     const nextRes = try call(ctx, cs, "inbox_next", null);
     try wantToolOK(ctx, "inbox_next", nextRes);
@@ -702,6 +725,25 @@ pub fn testMCPSourceFlow(ctx: *Ctx) anyerror!void {
         return ctx.fatal("inbox stats = pending={d} remaining={d}, want a single pending capture after the retry", .{
             nextEnv.stats.pending, nextEnv.stats.remaining,
         });
+
+    const Case = struct { coverage: []const u8, retrieval: ?json.Value };
+    for ([_]Case{
+        .{ .coverage = "partial", .retrieval = try reportWindow(ctx, true, &.{}) },
+        .{ .coverage = "failed", .retrieval = try reportWindow(ctx, false, &.{mcp.val("timeout")}) },
+        .{ .coverage = "unverified", .retrieval = null },
+    }) |case| {
+        var batch = try mcp.obj(ctx.arena, &.{
+            .{ "source_id", mcp.val("notes-dir") },
+            .{ "batch_id", mcp.val(case.coverage) },
+            .{ "idempotency_key", mcp.val(case.coverage) },
+            .{ "items", try mcp.arr(ctx.arena, &.{}) },
+        });
+        if (case.retrieval) |window| try batch.object.put(ctx.arena, "retrieval", window);
+        const result = try call(ctx, cs, "record_source_review", batch);
+        const report = try scDecode(ctx, SourceReviewEnv, "record_source_review", result);
+        if (!std.mem.eql(u8, report.review.coverage, case.coverage))
+            return ctx.fatal("coverage = {s}, want {s}", .{ report.review.coverage, case.coverage });
+    }
 
     // observed is refused at the model-facing boundary with invalid_input.
     const observed = try call(ctx, cs, "record_source_review", try mcp.obj(ctx.arena, &.{
