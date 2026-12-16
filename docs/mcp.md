@@ -55,7 +55,7 @@ cannot undo a committed transaction; retry with the same idempotency key.
 | `capture` | Store text in the inbox |
 | `inbox_next` | Return the oldest pending capture plus remaining counts |
 | `process_capture` | Process a capture; `work_items` accepts an optional `external_ref` object with `provider`, `id` and HTTPS `url` |
-| `prepare` | Read the daily brief or set `packet: true` for up to three candidates, pending and waiting counts, and the active goal if present |
+| `prepare` | Read the daily brief or set `packet: true` for up to three distinct candidates (MITs first), pending and waiting counts, and the active goal if present |
 | `commit_plan` | Commit a daily or weekly plan |
 | `focus_start` | Open the actor's single focus session |
 | `checkpoint` | Record progress without changing the work item revision |
@@ -71,6 +71,14 @@ cannot undo a committed transaction; retry with the same idempotency key.
 | `doc_get` | Read one document by kind and slug, body included; optionally select a bound scope; an ambiguous slug requires scope |
 | `doc_related` | Return a document's outlinks and backlinks, resolved inside its own scope; optionally select a bound scope |
 | `doc_put` | Create or update one knowledge draft in a selected bound scope: `slug`, `title`, `body`, `scope` and `expected_revision` only; combined content limit 512 KiB |
+
+After reconnecting, call `prepare` before `focus_start`. Both forms include
+`active_focus` only when the bound actor has an open session on a visible task.
+Its `id` is the existing `focus_id` for `focus_finish`; use `work_item_id` for
+`checkpoint`. The latest task checkpoint supplies `next_action` when present.
+The packet reports `truncated: true` when it shortens text or omits candidates.
+`omitted` counts only skipped candidates, so it can be zero. Use `read` for
+the full checkpoint. `date` selects the plan, not a historical focus session.
 
 `process_capture` accepts `expected_revision`; omitting it (or passing 0)
 skips the optimistic revision check, while the pending/deferred state guard

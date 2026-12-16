@@ -11,6 +11,7 @@ const records = @import("records.zig");
 const history = @import("history.zig");
 const registry = @import("registry.zig");
 const goals = @import("goals.zig");
+const focus = @import("focus.zig");
 const work = @import("work.zig");
 const reviews = @import("reviews.zig");
 const sources = @import("sources.zig");
@@ -120,11 +121,9 @@ pub fn prepare(s: *Store, a: std.mem.Allocator, b: domain.Binding, date_in: []co
     var brief = domain.PlanBrief{
         .profile = b.profile,
         .date = date,
-        .mits = &.{},
-        .next = &.{},
-        .waiting = &.{},
+        .active_focus = try focus.activeFocus(s, a, b),
+        .goal = try goals.activeGoal(s, a, b),
     };
-    brief.goal = try goals.activeGoal(s, a, b);
     if (full) {
         brief.subgoals = try goals.activeSubgoals(s, a, b.profile);
         var week_buf: [8]u8 = undefined;
@@ -161,13 +160,7 @@ pub fn prepare(s: *Store, a: std.mem.Allocator, b: domain.Binding, date_in: []co
                 return e;
             };
             try mits.append(a, item);
-            var q = try s.db.prepare(
-                "SELECT id, scope_id, work_item_id, result, evidence_json, uncertainties, next_action, revision, created_at " ++
-                    "FROM checkpoints WHERE work_item_id = ? ORDER BY revision DESC LIMIT 1",
-            );
-            defer q.finalize();
-            try shared.bindParams(q, .{item.id});
-            if (try q.step()) try cps.append(a, try records.scan(domain.Checkpoint, a, q));
+            if (try focus.lastCheckpoint(s, a, item.id)) |cp| try cps.append(a, cp);
         }
         brief.mits = mits.items;
         if (cps.items.len > 0) brief.checkpoints = cps.items;
@@ -195,44 +188,59 @@ fn countInScopes(s: *Store, a: std.mem.Allocator, b: domain.Binding, table: []co
 /// bodies, and trimmed again if the bytes exceed the cap.
 pub fn preparePacket(s: *Store, a: std.mem.Allocator, b: domain.Binding, date_in: []const u8, now: Timestamp) ![]const u8 {
     const brief = try prepare(s, a, b, date_in, now, false);
-    const Candidate = struct { item: domain.WorkItem, role: []const u8 };
-    var all: std.ArrayList(Candidate) = .empty;
-    for (brief.mits) |it| try all.append(a, .{ .item = it, .role = "mit" });
-    for (brief.next) |it| try all.append(a, .{ .item = it, .role = "next" });
+    var candidates: [3]*const domain.WorkItem = undefined;
+    var total = brief.mits.len;
+    for (brief.mits[0..@min(total, candidates.len)], 0..) |*item, i| candidates[i] = item;
+    for (brief.next) |*item| {
+        if (brief.isMit(item.id)) continue;
+        if (total < candidates.len) candidates[total] = item;
+        total += 1;
+    }
     const pending = try countInScopes(s, a, b, "captures", "processing_state = 'pending'");
     const waiting = try countInScopes(s, a, b, "work_items", "lifecycle = 'waiting'");
 
-    var shown: usize = @min(all.items.len, 3);
+    const shown = @min(total, candidates.len);
+    var text_limit: usize = 120;
     while (true) {
+        var truncated = shown < total;
         var aw = std.Io.Writer.Allocating.init(a);
         var o = try jsonw.Obj.init(&aw.writer);
         try o.str("profile", brief.profile);
         try o.str("date", brief.date);
+        if (brief.active_focus) |active| {
+            var summary = active;
+            if (active.next_action.len > text_limit) truncated = true;
+            summary.next_action = errors.utf8Prefix(active.next_action, text_limit);
+            try o.raw("active_focus", try jsonw.encodeObject(a, summary));
+        }
         if (brief.goal) |g| {
             var go = try o.obj("goal");
             try go.str("id", g.id);
-            try go.str("statement", try shared.clip(a, g.statement, 120));
+            if (g.statement.len > text_limit) truncated = true;
+            try go.str("statement", errors.utf8Prefix(g.statement, text_limit));
             try go.optStr("end_on", g.end_on);
             try go.end();
         }
         var arr = try o.arr("candidates");
-        for (all.items[0..shown]) |cand| {
+        for (candidates[0..shown], 0..) |item, i| {
             var co = try arr.obj();
-            try co.str("id", cand.item.id);
-            try co.str("role", cand.role);
-            try co.str("title", try shared.clip(a, cand.item.title, 120));
+            try co.str("id", item.id);
+            try co.str("role", if (i < brief.mits.len) "mit" else "next");
+            if (item.title.len > text_limit) truncated = true;
+            try co.str("title", errors.utf8Prefix(item.title, text_limit));
             try co.end();
         }
         try arr.end();
         try o.int("pending_captures", pending);
         try o.int("waiting", waiting);
-        if (shown < all.items.len) {
+        if (truncated) {
             try o.boolean("truncated", true);
-            try o.int("omitted", @intCast(all.items.len - shown));
+            try o.int("omitted", @intCast(total - shown));
         }
         try o.end();
-        if (aw.written().len <= packet_cap or shown == 0) return aw.written();
-        shown -= 1;
+        if (aw.written().len <= packet_cap) return aw.written();
+        if (text_limit == 0) return errors.invalid("prepare packet identifiers exceed byte limit", .{});
+        text_limit /= 2;
     }
 }
 

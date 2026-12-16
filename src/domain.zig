@@ -344,9 +344,23 @@ pub const Plan = struct {
     };
 };
 
+pub const ActiveFocus = struct {
+    id: []const u8,
+    work_item_id: []const u8,
+    next_action: []const u8,
+
+    pub const write = schema.write;
+    pub const fields = [_]schema.FieldSpec{
+        .{ .name = "id", .kind = .text, .column = 0 },
+        .{ .name = "work_item_id", .kind = .text, .column = 1 },
+        .{ .name = "next_action", .kind = .empty_text, .column = 2 },
+    };
+};
+
 pub const PlanBrief = struct {
     profile: []const u8,
     date: []const u8,
+    active_focus: ?ActiveFocus = null,
     goal: ?Goal = null,
     mits: []const WorkItem = &.{},
     next: []const WorkItem = &.{},
@@ -359,10 +373,16 @@ pub const PlanBrief = struct {
     weekly_plan: ?Plan = null,
     weekly_items: ?[]const WorkItem = null,
 
+    pub fn isMit(self: *const PlanBrief, id: []const u8) bool {
+        for (self.mits) |mit| if (std.mem.eql(u8, mit.id, id)) return true;
+        return false;
+    }
+
     pub const write = schema.write;
     pub const fields = [_]schema.FieldSpec{
         .{ .name = "profile", .kind = .text },
         .{ .name = "date", .kind = .text },
+        .{ .name = "active_focus", .kind = .opt_obj },
         .{ .name = "goal", .kind = .opt_obj },
         .{ .name = "mits", .kind = .array_obj_or_null },
         .{ .name = "next", .kind = .array_obj_or_null },

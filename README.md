@@ -118,6 +118,10 @@ example IDs below with the IDs printed by the preceding commands:
 
 You can stop after capture and process the note later. `prepare` shows the
 committed plan; it does not choose or commit priorities for you.
+If you reconnect with a focus still open, run `./ztd prepare` before starting
+another. It shows the focus ID, task ID and latest next action, even on a new
+day without a plan. Use `./ztd prepare --packet` for up to three distinct
+candidates, with committed MITs first.
 
 Every command accepts `--json` and returns an envelope:
 

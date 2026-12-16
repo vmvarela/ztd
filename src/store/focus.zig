@@ -58,7 +58,23 @@ fn writeFocusFinishRequest(w: *std.Io.Writer, cmd: FocusFinishCmd) !void {
     try o.end();
 }
 
-fn lastCheckpoint(s: *Store, a: std.mem.Allocator, work_item_id: []const u8) !?domain.Checkpoint {
+pub fn activeFocus(s: *Store, a: std.mem.Allocator, b: domain.Binding) !?domain.ActiveFocus {
+    const sql = try std.fmt.allocPrint(a,
+        \\SELECT f.id, f.work_item_id, c.next_action
+        \\FROM focus_sessions f JOIN work_items w ON w.id = f.work_item_id
+        \\LEFT JOIN checkpoints c ON c.work_item_id = w.id AND c.scope_id = w.scope_id
+        \\WHERE f.profile_id = ? AND f.actor_id = ? AND f.ended_at IS NULL AND w.scope_id IN ({s})
+        \\ORDER BY c.revision DESC LIMIT 1
+    , .{try shared.scopeFilter(a, b.scopes.len)});
+    var stmt = try s.db.prepare(sql);
+    defer stmt.finalize();
+    try shared.bindParams(stmt, .{ b.profile, b.actor });
+    _ = try shared.scopeArgs(stmt, 3, b);
+    if (!try stmt.step()) return null;
+    return try records.scan(domain.ActiveFocus, a, stmt);
+}
+
+pub fn lastCheckpoint(s: *Store, a: std.mem.Allocator, work_item_id: []const u8) !?domain.Checkpoint {
     var stmt = try s.db.prepare(
         "SELECT id, scope_id, work_item_id, result, evidence_json, uncertainties, next_action, revision, created_at " ++
             "FROM checkpoints WHERE work_item_id = ? ORDER BY revision DESC LIMIT 1",
