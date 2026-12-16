@@ -34,6 +34,7 @@ pub fn testWorkspaceProfiles(ctx: *Ctx) anyerror!void {
         const capture = try runOK(ctx, home, cwd, &.{ "capture", "--key", id, capture_text });
         const capture_id = harness.jstr(capture, "id") orelse return ctx.fatal("capture omitted id", .{});
         const title = try std.fmt.allocPrint(ctx.arena, "workspace plan item {s}", .{id});
+        const goal = try std.fmt.allocPrint(ctx.arena, "workspace goal {s}", .{id});
         const body = try std.fmt.allocPrint(ctx.arena, "workspace document {s}", .{id});
         const outcomes = try std.fmt.allocPrint(ctx.arena, "workspace review {s}", .{id});
         const external_ref = try std.fmt.allocPrint(ctx.arena,
@@ -57,6 +58,7 @@ pub fn testWorkspaceProfiles(ctx: *Ctx) anyerror!void {
         if (items.len == 0) return ctx.fatal("process created no work item", .{});
         const item_id = harness.jstr(items[0], "id") orelse return ctx.fatal("work item omitted id", .{});
         const item_ref = try std.fmt.allocPrint(ctx.arena, "{s}:mit", .{item_id});
+        _ = try runOK(ctx, home, cwd, &.{ "goal", "set", "--key", "workspace-goal", "--statement", goal });
         _ = try runOK(ctx, home, cwd, &.{ "plan", "commit", "--key", "workspace-plan", "--period", "2026-12-15", "--item", item_ref });
         _ = try runOK(ctx, home, cwd, &.{ "doc", "put", "--scope", "personal", "--kind", "knowledge", "--slug", "workspace-isolation", "--title", "Workspace document", "--body", body });
         _ = try runOK(ctx, home, cwd, &.{ "review", "weekly", "--key", "workspace-review", "--period", "2026-W50", "--outcomes", outcomes, "--coverage", "synthetic coverage" });
@@ -72,7 +74,7 @@ pub fn testWorkspaceProfiles(ctx: *Ctx) anyerror!void {
         profiles[i] = .{ .id = id, .cwd = cwd, .export_path = export_path, .snapshot = snapshot_path };
     }
 
-    const marker_prefixes = [_][]const u8{ "workspace capture", "workspace plan item", "workspace document", "workspace review" };
+    const marker_prefixes = [_][]const u8{ "workspace capture", "workspace plan item", "workspace goal", "workspace document", "workspace review" };
     for (profiles) |p| {
         const data = try exportData(ctx, p.export_path);
         for (profiles) |other| {
@@ -90,6 +92,9 @@ pub fn testWorkspaceProfiles(ctx: *Ctx) anyerror!void {
     const restore_home = try ctx.tempDir("-restore-home");
     const restore_cwd = try workspaceDir(ctx, "alpha");
     _ = try runOK(ctx, restore_home, restore_cwd, &.{ "restore", "--from", profiles[0].export_path });
+    const restored_goal = try runOK(ctx, restore_home, restore_cwd, &.{ "goal", "show" });
+    if (!harness.containsString(restored_goal, "workspace goal alpha"))
+        return ctx.fatal("same-profile restore lost the primary goal", .{});
     const restored_export = try runOK(ctx, restore_home, restore_cwd, &.{"export"});
     const restored_path = harness.jstr(restored_export, "path") orelse return ctx.fatal("restore export omitted path", .{});
     const restored_data = try exportData(ctx, restored_path);
@@ -205,6 +210,10 @@ fn runOK(ctx: *Ctx, home: []const u8, cwd: []const u8, args: []const []const u8)
         "plan commit"
     else if (std.mem.eql(u8, args[0], "doc"))
         "doc put"
+    else if (std.mem.eql(u8, args[0], "goal") and std.mem.eql(u8, args[1], "set"))
+        "goal set"
+    else if (std.mem.eql(u8, args[0], "goal"))
+        "goal show"
     else
         args[0];
     return ctx.wantOK(try ctx.runWorkspaceAt(home, cwd, args), command);

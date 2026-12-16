@@ -175,10 +175,6 @@ fn checkExportDestination(c: *Cli, out: []const u8) !void {
     }
 }
 
-fn lessCount(_: void, x: backup.TableCount, y: backup.TableCount) bool {
-    return std.mem.order(u8, x.name, y.name) == .lt;
-}
-
 pub fn cmdRestore(c: *Cli, args: []const []const u8) !void {
     const specs = [_]flags.Spec{.{ .name = "from", .value = true }};
     const p = try flags.parse(c.arena, args, &specs);
@@ -186,14 +182,13 @@ pub fn cmdRestore(c: *Cli, args: []const []const u8) !void {
     if (from.len == 0) return errors.invalid("--from is required", .{});
     var st = try c.openStore();
     defer st.close();
-    const counts = try backup.restoreFrom(&st, c.arena, c.io, from, c.workspace);
-    const sorted = try c.arena.dupe(backup.TableCount, counts);
-    std.mem.sort(backup.TableCount, sorted, {}, lessCount);
+    const report = try backup.restoreFrom(&st, c.arena, c.io, from, c.workspace);
     var aw = Io.Writer.Allocating.init(c.arena);
     var o = try jsonw.Obj.init(&aw.writer);
     var tables = try o.obj("tables");
-    for (sorted) |tc| try tables.int(tc.name, tc.count);
+    for (report.tables) |tc| try tables.int(tc.name, tc.count);
     try tables.end();
+    if (report.version == 2) try o.str("warning", "Version 2 backups did not include goals. Re-export the original database to recover them.");
     try o.end();
     try c.succeedData("restore", aw.written());
 }

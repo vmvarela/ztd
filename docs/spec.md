@@ -250,7 +250,9 @@ ALTER TABLE captures ADD COLUMN body_ref TEXT;
 
 `work_items.external_ref` is nullable JSON text. `process --external-ref` and `process_capture.external_ref` accept a provider, ID and HTTPS URL for `work_items` outcomes only. The capture outcome and all generated items retain the reference; the tracker remains authoritative. Omission preserves old request hashes and older version 2 exports restore with a null column.
 
-**Export format (breaking, versioned).** The canonical table list changes: `knowledge_records` leaves, `links` enters, and the new `documents`/`captures`/`sources` columns flow through automatically. `ztd export` writes `format: "ztd-export", version: 2`. `restore` accepts only that format and version; a `version: 1` export is rejected with `unsupported_format` (older databases still migrate through the normal schema chain). Restore rejects any missing canonical table and any unknown table, checking every table both ways. `snapshot` is a raw SQLite copy and is unaffected. A v2 binary cannot restore a v3 export; that is expected and documented.
+**JSON backups.** `ztd export` writes `format: "ztd-export", version: 3`. Version 3 adds the `goals` table to version 2, which replaced `knowledge_records` with `links`. Even an empty `goals` array is required. Older binaries cannot restore version 3.
+
+`restore` accepts versions 2 and 3 only. Missing or extra tables for that version cause `unsupported_format`. For version 2, `data.warning` explains that goals were not backed up. The report counts only tables present in the file. History and idempotency records are restored as written, never used to reconstruct goals. `snapshot` remains a SQLite copy.
 
 ### Knowledge store decision (confirmed)
 
@@ -423,7 +425,7 @@ Binary size, RSS and startup are plausible for a static SQLite-linked ReleaseFas
 - `migrate verify` passes on the legacy copy; quarantine preserved.
 - Migrations 0001–0013 apply cleanly on fresh and existing DBs; `user_version` correct; `PRAGMA foreign_key_check` empty after 0009/0010.
 - 0010 preserves every `knowledge_records` row (count + field assertions) and `documents_fts` matches `documents`.
-- Export/restore roundtrips: v3→v3 native (format version 2); a format version 1 export is rejected with `unsupported_format`.
+- Export/restore round-trips goals in format 3, warns on format 2 and rejects format 1 with `unsupported_format`.
 - Byte-cap and truncation-boundary tests fail the build on regression; `tools/list` does not grow over the measured v2 baseline (pinned exposure config).
 - Benchmark gates in §10 met or explicitly waived with rationale.
 - Token eval reports actual tokens, calls, latency and corrections; the ≥30% reduction is a goal with a written waiver, not a silent pass.
