@@ -16,10 +16,6 @@ const RoutineCmd = struct {
 
 const routine_columns = "id, scope_id, kind, cadence, last_completed_at, active, revision";
 
-fn scanRoutine(a: std.mem.Allocator, stmt: anytype) !domain.Routine {
-    return records.scanEntity(domain.Routine, &domain.routine_specs, a, stmt);
-}
-
 fn weekdayName(name: []const u8) ?u8 {
     const names = [_][]const u8{ "sun", "mon", "tue", "wed", "thu", "fri", "sat" };
     for (names, 0..) |n, i| {
@@ -115,7 +111,7 @@ pub fn dueRoutines(s: *Store, a: std.mem.Allocator, b: domain.Binding, date_text
 
     var items = std.ArrayList(domain.Routine).empty;
     while (try stmt.step()) {
-        const r = try scanRoutine(a, stmt);
+        const r = try records.scan(domain.Routine, a, stmt);
         const last = if (r.last_completed_at) |v| timeutil.parseTime(v) catch null else null;
         if (try routineDue(r.cadence, last, day)) try items.append(a, r);
     }
@@ -140,7 +136,7 @@ pub fn completeRoutine(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: [
     try shared.bindParams(stmt, .{id});
     _ = try shared.scopeArgs(stmt, 2, b);
     if (!try stmt.step()) return shared.rowAccessError(s, "routines", "routine", id);
-    var r = try scanRoutine(a, stmt);
+    var r = try records.scan(domain.Routine, a, stmt);
     if (!r.active) return errors.fail(.invalid_transition, "routine {s} is inactive", .{id});
 
     const day_text = try shared.fmtTs(a, day);

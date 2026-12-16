@@ -15,10 +15,6 @@ const inbox = @import("inbox.zig");
 const source_columns = "id, name, scope_id, kind, connector, provider, connection_ref, non_secret_query, cadence, " ++
     "auth_state, coverage_state, cursor, last_attempt_at, last_success_at, created_at, updated_at, reported_cursor, last_reported_at";
 
-fn scanSource(a: std.mem.Allocator, stmt: anytype) !domain.Source {
-    return records.scanEntity(domain.Source, &domain.source_specs, a, stmt);
-}
-
 pub fn listSources(s: *Store, a: std.mem.Allocator, b: domain.Binding) ![]domain.Source {
     try shared.validateBinding(b);
     const clause = try shared.scopeFilter(a, b.scopes.len);
@@ -27,7 +23,7 @@ pub fn listSources(s: *Store, a: std.mem.Allocator, b: domain.Binding) ![]domain
     defer stmt.finalize();
     _ = try shared.scopeArgs(stmt, 1, b);
     var list = std.ArrayList(domain.Source).empty;
-    while (try stmt.step()) try list.append(a, try scanSource(a, stmt));
+    while (try stmt.step()) try list.append(a, try records.scan(domain.Source, a, stmt));
     return list.items;
 }
 
@@ -92,7 +88,7 @@ fn loadSourceAny(s: *Store, a: std.mem.Allocator, id: []const u8) !?domain.Sourc
     defer q.finalize();
     try shared.bindParams(q, .{id});
     if (!try q.step()) return null;
-    return try scanSource(a, q);
+    return try records.scan(domain.Source, a, q);
 }
 
 pub fn loadSourceScope(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: []const u8) !domain.Source {
@@ -103,7 +99,7 @@ pub fn loadSourceScope(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: [
     try shared.bindParams(q, .{id});
     _ = try shared.scopeArgs(q, 2, b);
     if (!try q.step()) return shared.rowAccessError(s, "sources", "source", id);
-    return try scanSource(a, q);
+    return try records.scan(domain.Source, a, q);
 }
 
 fn refuseReusedSourceId(s: *Store, id: []const u8) !void {
@@ -172,10 +168,6 @@ fn sourceDeleteCommand(a: std.mem.Allocator, b: domain.Binding) ![64]u8 {
     return store.sha256hex(aw.written());
 }
 
-fn sourceFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Source {
-    return records.parseStored(domain.Source, a, v);
-}
-
 pub fn deleteSource(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: []const u8, key: []const u8, now: Timestamp) !domain.Source {
     try shared.validateBinding(b);
     if (!validSourceId(id)) return errors.invalid("source id must match [a-z][a-z0-9_-]{{1,63}}", .{});
@@ -193,7 +185,7 @@ pub fn deleteSource(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: []co
         if (try history.lookupIdemStmt(s, a, "source_delete", key, &hash)) |stored| {
             const parsed = std.json.parseFromSlice(std.json.Value, a, stored, .{}) catch
                 return errors.invalid("stored source result is not valid JSON", .{});
-            const out = try sourceFromValue(a, parsed.value);
+            const out = try records.parseStored(domain.Source, a, parsed.value);
             try s.commit();
             return out;
         }
@@ -470,10 +462,10 @@ pub fn sourceReviewResultFromValue(a: std.mem.Allocator, v: std.json.Value) !his
     const rev_value = jsonw.field(v, "review") orelse return errors.invalid("stored source review is missing review", .{});
     var captures: std.ArrayList(domain.Capture) = .empty;
     if (jsonw.arrField(v, "captures")) |list| {
-        for (list) |item| try captures.append(a, try inbox.captureFromValue(a, item));
+        for (list) |item| try captures.append(a, try records.decode(domain.Capture, a, item));
     }
     return .{
-        .review = try records.entityFromValue(domain.SourceReview, &domain.source_review_specs, a, rev_value),
+        .review = try records.decode(domain.SourceReview, a, rev_value),
         .captures = captures.items,
     };
 }

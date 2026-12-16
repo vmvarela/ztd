@@ -37,10 +37,6 @@ fn writeReviewRequest(w: *std.Io.Writer, cmd: ReviewCmd, derive: bool, calendar_
     try o.end();
 }
 
-fn reviewFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Review {
-    return records.entityFromValue(domain.Review, &domain.review_specs, a, v);
-}
-
 pub fn recordReview(s: *Store, a: std.mem.Allocator, cmd: ReviewCmd, derive: bool, calendar_assert: []const u8, now: Timestamp) !domain.Review {
     try shared.validateBinding(cmd.binding);
     try shared.requireKey(cmd.key);
@@ -63,7 +59,7 @@ pub fn recordReview(s: *Store, a: std.mem.Allocator, cmd: ReviewCmd, derive: boo
         try s.commit();
         const parsed = std.json.parseFromSlice(std.json.Value, a, stored, .{}) catch
             return errors.fail(.io_error, "stored result is unreadable", .{});
-        return reviewFromValue(a, parsed.value);
+        return records.decode(domain.Review, a, parsed.value);
     }
     const owned = registry.profileScopes(s, a, cmd.binding.profile) catch |e| {
         if (errors.getFamily() == .not_found) return errors.fail(.not_found, "profile {s} does not exist", .{cmd.binding.profile});

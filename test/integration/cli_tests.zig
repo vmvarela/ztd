@@ -1,6 +1,4 @@
-//! CLI aliases that no golden covers: `routine`/`due` forward to the routines
-//! command unchanged. The Go suite exercised these through cli_test.go, which
-//! is not ported, so the aliases are pinned here.
+//! CLI behavior not covered by the golden corpus.
 
 const std = @import("std");
 const json = std.json;
@@ -44,6 +42,19 @@ pub fn testBooleanFlagValue(ctx: *Ctx) anyerror!void {
     const on = try ctx.wantOK(try ctx.run(db, &.{ "prepare", "--packet" }), "prepare");
     if (harness.jget(on, "candidates") == null)
         return ctx.fatal("prepare --packet did not return the packet: {s}", .{try compact(ctx, on)});
+}
+
+pub fn testPrimaryGoalTransitions(ctx: *Ctx) anyerror!void {
+    const db = try ctx.tempDb();
+    _ = try ctx.wantOK(try ctx.run(db, &.{ "init", "--non-interactive", "--scope", "id=personal,kind=personal" }), "init");
+    _ = try ctx.wantOK(try ctx.run(db, &.{ "goal", "set", "--key", "first", "--statement", "First" }), "goal set");
+    const done = try ctx.wantOK(try ctx.run(db, &.{ "goal", "complete" }), "goal complete");
+    if (!harness.containsString(done, "completed")) return ctx.fatal("goal did not complete", .{});
+    try ctx.wantErr(try ctx.run(db, &.{ "goal", "cancel" }), 1, "goal", "not_found");
+    _ = try ctx.wantOK(try ctx.run(db, &.{ "goal", "set", "--key", "second", "--statement", "Second" }), "goal set");
+    const cancelled = try ctx.wantOK(try ctx.run(db, &.{ "goal", "cancel" }), "goal cancel");
+    if (!harness.containsString(cancelled, "Second") or !harness.containsString(cancelled, "cancelled"))
+        return ctx.fatal("cancel did not target the new primary goal", .{});
 }
 
 pub fn testPrepareFullAndReviewFull(ctx: *Ctx) anyerror!void {

@@ -34,7 +34,7 @@ fn outcomeFromValue(a: std.mem.Allocator, stored: []const u8) !domain.Outcome {
     const parsed = std.json.parseFromSlice(std.json.Value, a, stored, .{}) catch
         return .{ .kind = try shared.dup(a, stored) };
     if (parsed.value != .object) return .{ .kind = try shared.dup(a, stored) };
-    return records.entityFromValue(domain.Outcome, &domain.outcome_specs, a, parsed.value);
+    return records.decode(domain.Outcome, a, parsed.value);
 }
 
 fn scanCapture(a: std.mem.Allocator, stmt: sqlite.Statement) !domain.Capture {
@@ -198,11 +198,7 @@ fn writeCaptureFields(inner: *jsonw.Obj, cmd: CaptureCmd, source: []const u8) !v
 fn parseCaptureResult(a: std.mem.Allocator, result: []const u8) !domain.Capture {
     const parsed = std.json.parseFromSlice(std.json.Value, a, result, .{}) catch
         return errors.fail(.io_error, "stored result is unreadable", .{});
-    return captureFromValue(a, parsed.value);
-}
-
-pub fn captureFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Capture {
-    return records.entityFromValue(domain.Capture, &domain.capture_specs, a, v);
+    return records.decode(domain.Capture, a, parsed.value);
 }
 
 pub fn inboxNext(s: *Store, a: std.mem.Allocator, b: domain.Binding, now: Timestamp) !domain.Capture {
@@ -537,9 +533,9 @@ fn parseProcessResult(a: std.mem.Allocator, stored: []const u8) !history.Process
     const cap_val = jsonw.field(parsed.value, "capture") orelse return errors.fail(.io_error, "stored result is unreadable", .{});
     var items = std.ArrayList(domain.WorkItem).empty;
     if (jsonw.arrField(parsed.value, "work_items")) |list| {
-        for (list) |v| try items.append(a, try work.workItemFromValueFull(a, v));
+        for (list) |v| try items.append(a, try records.decode(domain.WorkItem, a, v));
     }
-    return .{ .capture = try captureFromValue(a, cap_val), .work_items = items.items };
+    return .{ .capture = try records.decode(domain.Capture, a, cap_val), .work_items = items.items };
 }
 
 test "capture writes one pending row and replays idempotently" {

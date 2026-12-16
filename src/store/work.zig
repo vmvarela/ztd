@@ -19,10 +19,6 @@ pub const work_item_columns = "id, scope_id, area_id, project_id, context_id, ti
 const lifecycle_order = "ORDER BY CASE lifecycle " ++
     "WHEN 'next' THEN 0 WHEN 'waiting' THEN 1 WHEN 'someday' THEN 2 ELSE 3 END, ";
 
-pub fn scanWorkItem(a: std.mem.Allocator, stmt: anytype) !domain.WorkItem {
-    return records.scanEntity(domain.WorkItem, &domain.work_item_specs, a, stmt);
-}
-
 pub fn getWorkItem(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: []const u8) !domain.WorkItem {
     try shared.validateBinding(b);
     const clause = try shared.scopeFilter(a, b.scopes.len);
@@ -32,7 +28,7 @@ pub fn getWorkItem(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: []con
     try shared.bindParams(stmt, .{id});
     _ = try shared.scopeArgs(stmt, 2, b);
     if (!try stmt.step()) return shared.rowAccessError(s, "work_items", "work item", id);
-    return scanWorkItem(a, stmt);
+    return records.scan(domain.WorkItem, a, stmt);
 }
 
 const ListFilter = struct {
@@ -97,7 +93,7 @@ pub fn listWorkItems(
         idx += 1;
     }
     var list = std.ArrayList(domain.WorkItem).empty;
-    while (try stmt.step()) try list.append(a, try scanWorkItem(a, stmt));
+    while (try stmt.step()) try list.append(a, try records.scan(domain.WorkItem, a, stmt));
     return list.items;
 }
 
@@ -114,7 +110,7 @@ pub fn find(s: *Store, a: std.mem.Allocator, b: domain.Binding, query: []const u
     try stmt.bindText(idx, query);
     try stmt.bindInt(idx + 1, limit);
     var list = std.ArrayList(domain.WorkItem).empty;
-    while (try stmt.step()) try list.append(a, try scanWorkItem(a, stmt));
+    while (try stmt.step()) try list.append(a, try records.scan(domain.WorkItem, a, stmt));
     return list.items;
 }
 
@@ -197,7 +193,7 @@ pub fn moveWorkItem(s: *Store, a: std.mem.Allocator, cmd: MoveCmd, now: Timestam
         try s.commit();
         const parsed = std.json.parseFromSlice(std.json.Value, a, stored, .{}) catch
             return errors.fail(.io_error, "stored result is unreadable", .{});
-        return workItemFromValueFull(a, parsed.value);
+        return records.decode(domain.WorkItem, a, parsed.value);
     }
 
     // Same loader as `show`, so a foreign id answers scope_denied either way.
@@ -331,8 +327,4 @@ fn writeMoveRequest(w: *std.Io.Writer, cmd: MoveCmd) !void {
     }
     try o.int("Expected", cmd.expected);
     try o.end();
-}
-
-pub fn workItemFromValueFull(a: std.mem.Allocator, v: std.json.Value) !domain.WorkItem {
-    return records.entityFromValue(domain.WorkItem, &domain.work_item_specs, a, v);
 }

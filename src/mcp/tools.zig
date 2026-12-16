@@ -255,9 +255,9 @@ fn toolPrepare(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.j
 }
 
 fn toolCommitPlan(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.json.Value, now: timeutil.Timestamp) ![]const u8 {
-    var items: []const planning.PlanItemCmd = &.{};
+    var items: []const domain.PlanItem = &.{};
     if (argArr(args, "items")) |raw| {
-        const list = try a.alloc(planning.PlanItemCmd, raw.len);
+        const list = try a.alloc(domain.PlanItem, raw.len);
         for (raw, 0..) |it, i| {
             list[i] = .{
                 .work_item_id = try shared.dup(a, argStr(it, "work_item_id")),
@@ -613,7 +613,7 @@ test "each MCP source schema declares every field the source writer can emit" {
             else
                 jsonw.field(jsonw.field(props, "sources") orelse continue, "items").?;
             const fields = jsonw.field(source, "properties").?;
-            for (domain.source_specs) |spec| try std.testing.expect(fields.object.contains(spec.json));
+            for (domain.Source.fields) |field| try std.testing.expect(fields.object.contains(field.key()));
             checked += 1;
         }
     }
