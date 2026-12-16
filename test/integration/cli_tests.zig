@@ -32,6 +32,9 @@ pub fn testRoutineAliases(ctx: *Ctx) anyerror!void {
 pub fn testBooleanFlagValue(ctx: *Ctx) anyerror!void {
     const db = try ctx.tempDb();
     _ = try ctx.wantOK(try ctx.run(db, &.{ "init", "--non-interactive", "--scope", "id=personal,kind=personal" }), "init");
+    const literal = try ctx.wantOK(try ctx.run(db, &.{ "capture", "--", "note", "--workspace", "--db", "text" }), "capture");
+    if (!std.mem.eql(u8, harness.jstr(literal, "original_text") orelse "", "note --workspace --db text"))
+        return ctx.fatal("capture interpreted literal text as global flags", .{});
 
     // The packet carries `candidates`; the full brief carries `mits`.
     const off = try ctx.wantOK(try ctx.run(db, &.{ "prepare", "--packet=false" }), "prepare");
@@ -96,6 +99,10 @@ pub fn testProcessReplayKeepsFields(ctx: *Ctx) anyerror!void {
 
 pub fn testExportNoReplace(ctx: *Ctx) anyerror!void {
     const db = try ctx.tempDb();
+    for ([_][]const u8{ "export", "snapshot" }) |command| {
+        try ctx.wantErr(try ctx.run(db, &.{command}), 1, command, "invalid_input");
+        if (ctx.exists(db)) return ctx.fatal("{s} opened the database before validating --out", .{command});
+    }
     _ = try ctx.wantOK(try ctx.run(db, &.{ "init", "--non-interactive", "--scope", "id=personal,kind=personal" }), "init");
     const out = try std.fmt.allocPrint(ctx.arena, "{s}.json", .{db});
     try ctx.writeFile(out, "keep");

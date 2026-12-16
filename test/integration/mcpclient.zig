@@ -39,22 +39,31 @@ pub const Client = struct {
     /// like the Go SDK's Connect does.
     pub fn connect(ctx: *Ctx, db: []const u8, extra: []const []const u8) !*Client {
         const home = try ctx.tempDir("-mcp-home");
-        const tmp = try ctx.tempDir("-mcp-tmp");
-        const env = try ctx.childEnv(home, tmp);
-
         const argv = try ctx.arena.alloc([]const u8, 4 + extra.len);
         argv[0] = ctx.bin;
         argv[1] = "--db";
         argv[2] = db;
         argv[3] = "mcp";
         @memcpy(argv[4..], extra);
+        return connectArgv(ctx, argv, home, null);
+    }
 
+    pub fn connectWorkspace(ctx: *Ctx, home: []const u8, cwd: []const u8) !*Client {
+        return connectArgv(ctx, &.{ ctx.bin, "--workspace", "mcp" }, home, cwd);
+    }
+
+    fn connectArgv(ctx: *Ctx, argv_in: []const []const u8, home: []const u8, cwd: ?[]const u8) !*Client {
+        const tmp = try ctx.tempDir("-mcp-tmp");
+        const env = try ctx.childEnv(home, tmp);
+        const argv = try ctx.arena.dupe([]const u8, argv_in);
+        if (cwd != null) argv[0] = try Io.Dir.cwd().realPathFileAlloc(ctx.io, argv[0], ctx.arena);
         const child = std.process.spawn(ctx.io, .{
             .argv = argv,
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .pipe,
             .environ_map = &env,
+            .cwd = if (cwd) |path| .{ .path = path } else .inherit,
         }) catch |err|
             return ctx.fatal("connect mcp over stdio: {s}", .{@errorName(err)});
 

@@ -26,8 +26,7 @@ opencode mcp add ztd -- /absolute/path/to/ztd mcp
 ```
 
 The server starts with the default binding of the CLI: the planning profile
-without `client:*` and `work` scopes, so a personal session never returns
-client work. A client session selects its scope when the server starts — a
+without `client:*` and `work` scopes by default. A client session selects its scope when the server starts — a
 tool argument cannot:
 
 ```sh
@@ -36,19 +35,27 @@ ztd mcp --scope client:prisamedia
 ZTD_SCOPES=client:prisamedia ztd mcp
 ```
 
-The binding is fixed when the process starts; a tool argument cannot widen it.
-Every row still carries its own scope, so captures and work items remain
-labelled. There is no second `ztd_work` server and no `ztd_work_*` permission
-key.
+For [independent workspaces](../README.md#independent-workspaces), start
+`ztd --workspace mcp` in the directory containing `.ztd/config.json`. Check
+`status` before reading or writing. No tool can change the binding. A missing,
+invalid or changed profile invalidates the session; reconnect rather than
+retrying on that connection.
+
+Request protocol `2025-06-18` in `initialize`. Unsupported revisions return
+`-32602` with the supported version. `notifications/cancelled` takes the
+original `requestId` (strings and numbers are distinct). A cancellation
+received before commit prevents the write and suppresses the reply. It
+cannot undo a committed transaction; retry with the same idempotency key.
 
 ## Tools
 
 | Tool | Purpose |
 | --- | --- |
+| `status` | Read the fixed profile, actor and effective scopes without revealing storage paths |
 | `capture` | Store text in the inbox |
 | `inbox_next` | Return the oldest pending capture plus remaining counts |
-| `process_capture` | Turn a capture into work items, a reference, an immediate result, a defer or a discard |
-| `prepare` | Read-only daily brief: active goal, committed MITs, candidates, latest checkpoints, and source coverage when sources exist |
+| `process_capture` | Process a capture; `work_items` accepts an optional `external_ref` object with `provider`, `id` and HTTPS `url` |
+| `prepare` | Read the daily brief or set `packet: true` for up to three candidates, pending and waiting counts, and the active goal if present |
 | `commit_plan` | Commit a daily or weekly plan |
 | `focus_start` | Open the actor's single focus session |
 | `checkpoint` | Record progress without changing the work item revision |
@@ -56,6 +63,7 @@ key.
 | `record_review` | Record a daily, weekly, monthly or yearly review |
 | `find` | Search visible work items; default 8, maximum 20 |
 | `read` | Expand up to 5 work items or captures by ID; work items also include their latest checkpoint, if any |
+| `trace` | Follow a compact chain of IDs, relations and labels without bodies |
 | `sources` | List configured sources: identity, kind, connector, coverage and cursor; never provider contents |
 | `record_source_review` | Ingest one reported batch for a source as pending captures |
 | `delete_source` | Delete one source that no capture or review refers to; requires `idempotency_key`; served only with `--allow-delete-source` |
@@ -68,6 +76,12 @@ key.
 skips the optimistic revision check, while the pending/deferred state guard
 still prevents double processing. `read` fails the whole batch if any ID is
 missing; ask for fewer IDs when partial results are preferable.
+
+To measure an agent session, run `zig build` then `python3 scripts/daily.py`.
+The script initializes a disposable profile and exercises status, capture,
+processing, compact preparation, plan commitment, focus, checkpoint and
+resumption. It counts compact UTF-8 `structuredContent` bytes per call, not
+tokens, duplicate text, JSON-RPC framing or the one-time tool catalog.
 
 Every mutation requires `idempotency_key`. The server hashes the canonical
 payload, so the same key and payload replay the stored result and the same key

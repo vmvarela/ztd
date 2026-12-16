@@ -151,9 +151,9 @@ Hand-rolled JSON-RPC 2.0 over stdio implementing `initialize`, `notifications/in
 - **Pagination:** `tools/list` and `prompts/list` return everything in one page and omit `nextCursor`; a client-sent cursor is ignored, not an error.
 - **Errors:** JSON-RPC error codes for transport/protocol, the v2 error family inside `isError` tool results.
 
-Tool names and argument shapes stay compatible with v2 where unchanged. **New capability folds into existing tools** rather than adding schemas: `doc_put` takes `record_kind`/`rationale`/`options`/`evidence`; `record_review` takes `derive`; `prepare` takes `packet`; `doc_search` takes `record_kind`. Any new capability folds into existing tools or displaces one; `trace` is the single approved new-tool exception.
+Tool names and argument shapes stay compatible with v2 where unchanged. **New capability folds into existing tools** rather than adding schemas: `doc_put` takes `record_kind`/`rationale`/`options`/`evidence`; `record_review` takes `derive`; `prepare` takes `packet`; `doc_search` takes `record_kind`. The exceptions are `trace` and read-only `status` for inspecting a fixed session.
 
-**`tools/list` budget (re-baselined).** The payload must not grow over the **measured v2 baseline**, which Stage 0 pins. A dev build of repo main measures ~31 KiB (17 default tools; `delete_source` is opt-in behind `--allow-delete-source`), dominated by `outputSchema`, not descriptions (`prepare` alone ~5.3 KiB, of which ~4.8 KiB is `outputSchema`). The earlier 12 KiB aspiration is **dropped as unsatisfiable** without a breaking change. Omitting `outputSchema` from `tools/list` would shrink it dramatically but is a host-visible breaking change and is explicitly out of scope unless separately approved. The corpus and baseline pin the exposure configuration (default 17 vs 18 registered + `trace` = 19). No MCP SDK dependency. The server is a thin adapter over `app`; it contains no business logic.
+**`tools/list` budget.** The default payload must not grow over the measured v2 baseline (17 tools, 31,306 bytes). Keep `outputSchema` and reuse local definitions within each tool. The current catalog has 19 default tools; `--allow-delete-source` adds a twentieth.
 
 ## 5. Data model
 
@@ -260,6 +260,10 @@ ALTER TABLE captures ADD COLUMN body_ref TEXT;
 
 `original_text` may be a bounded excerpt; `body_ref` points at the origin. `MaxSourceItemBytes` stays 64 KiB; `MaxSourceBatchItems` stays 500.
 
+**0013 — external ticket references**
+
+`work_items.external_ref` is nullable JSON text. `process --external-ref` and `process_capture.external_ref` accept a provider, ID and HTTPS URL for `work_items` outcomes only. The capture outcome and all generated items retain the reference; the tracker remains authoritative. Omission preserves old request hashes and older version 2 exports restore with a null column.
+
 **Export format (breaking, versioned).** The canonical table list changes: `knowledge_records` leaves, `links` enters, and the new `documents`/`captures`/`sources` columns flow through automatically. `ztd export` writes `format: "ztd-export", version: 2`. `restore` accepts only that format and version; a `version: 1` export is rejected with `unsupported_format` (older databases still migrate through the normal schema chain). Restore rejects any missing canonical table and any unknown table, checking every table both ways. `snapshot` is a raw SQLite copy and is unaffected. A v2 binary cannot restore a v3 export; that is expected and documented.
 
 ### Knowledge store decision (confirmed)
@@ -286,11 +290,13 @@ One layer: `documents`. Prose cards and structured records share the table; `rec
 | Documents | `doc put/get/list/search/related/log/lint/archive` | `doc_search`, `doc_get`, `doc_related`, `doc_put` | FTS5; wikilink/Markdown link graph; MCP `doc_put` is draft-only. |
 | Projects | `project add/list/show` | — | Desired outcome, status, repo_url, clone_path. |
 | Migration | `migrate import/verify/documents` | — | Read-only legacy copy; mapping file; quarantine. |
-| Durability | `export`, `restore`, `snapshot`, `check`, `recover` | — | `check --bindings` validates `.ztd.json`; `recover` is a compatibility no-op. |
-| Environment | `status`, `version`, `mcp` | — | DB resolution `--db` > `ZTD_DB` > `~/.ztd/ztd.db`. |
+| Durability | `export`, `restore`, `snapshot`, `check`, `recover` | — | `check --bindings` validates the workspace binding or standalone `.ztd.json`; `recover` is a compatibility no-op. |
+| Environment | `status`, `version`, `mcp` | `status` | Standalone DB resolution `--db` > `ZTD_DB` > `~/.ztd/ztd.db`. |
 | MCP prompts | — | Collect, Process, Plan, Do, Review, Simplify, Routines, Passion | Method prompts. |
 
-Scope binding precedence: `--scope` > `ZTD_SCOPES` > `.ztd.json` hint > profile scopes minus `client:*`/`work`. Source config: `--file` > `ZTD_SOURCES` > `~/.ztd/sources.json`.
+Scope binding precedence: `--scope` > `ZTD_SCOPES` > standalone `.ztd.json` hint > profile scopes minus `client:*`/`work`. An empty default never widens. Standalone source config: `--file` > `ZTD_SOURCES` > `~/.ztd/sources.json`.
+
+`--workspace` requires a valid `.ztd/config.json` in the current directory. The selected name owns a separate database, source config and backups under `~/.ztd/profiles/<name>/`. Reject path overrides and mismatched profiles. An MCP session cannot rebind; check its profile before dispatch, commit and reply.
 
 Integrations: OpenCode skills (`ztd`, `ztd-collect`, `ztd-do`, `ztd-knowledge`, `ztd-plan`, `ztd-process`, `ztd-repo`, `ztd-review`, `ztd-simplify`, `ztd-trusted-system`) and method templates (`day`, `week`, `review`, `journal`, `project`, `knowledge`). These are host-side; v3 keeps them working against the same CLI/MCP contract.
 
@@ -375,7 +381,7 @@ Integrations: OpenCode skills (`ztd`, `ztd-collect`, `ztd-do`, `ztd-knowledge`, 
 Additive only; existing commands keep their flags and JSON shape unless a compact default is introduced with `--full` escape.
 
 New CLI: `trace`, `override add`, `doc supersede`, `learn propose`, `review --derive`, `review --calendar-assert`, `review show`, `prepare --packet`, `source review --full`. Extended `doc put`: `--record-kind`, `--rationale`, `--options`, `--evidence`, `--approved-by`. Extended `doc search`: `--record-kind`.
-New MCP: `trace` only. `record_review` gains `derive`; `prepare` gains `packet`; `doc_put` gains `record_kind`/`rationale`/`options`/`evidence` and remains draft-only; `doc_search` gains a `record_kind` filter. No `record_decision`, `review_derive` or `prepare_packet` tools: those are argument shapes, not schemas. `delete_source` remains behind `--allow-delete-source`.
+New MCP: `trace` and `status`. `record_review` gains `derive`; `prepare` gains `packet`; `process_capture` gains `external_ref`; `doc_put` gains `record_kind`/`rationale`/`options`/`evidence` and remains draft-only; `doc_search` gains a `record_kind` filter. No `record_decision`, `review_derive` or `prepare_packet` tools: those are argument shapes, not schemas. `delete_source` remains behind `--allow-delete-source`.
 
 Byte caps in §3 are tested on the serialized JSON of every compact response.
 
@@ -395,11 +401,11 @@ One rewrite, one cutover. No dual-write, no incremental parity gates. The golden
 - every command and flag in the generated **and extended** matrix, each in JSON and text, for success **and** error paths (`Invalid`, `NotFound`, `ScopeDenied`, revision conflict);
 - idempotent replay (same key/request returns the stored result) and stale `--expected` rejection;
 - all five `process` outcomes, including `reference` and `immediate`;
-- MCP tools and 8 prompts: handshake/version negotiation, notifications, cancellation, unknown method, error results. Tool count is pinned by exposure config: 17 default (`delete_source` opt-in behind `--allow-delete-source`), 18 registered, +`trace` = 19; the Stage-0 baseline and corpus state which config they measure;
+- MCP tools and 8 prompts: handshake/version negotiation, notifications, cancellation, unknown method, error results. Pin 19 default tools, 20 with `--allow-delete-source`;
 - full journeys: capture→process→plan→focus→review; knowledge draft→verify→supersede; source reported batch→review→capture; legacy import including quarantine cases; **directory connector** (clean complete window → trusted cursor advances; read error → cursor unchanged; symlink escaping root rejected);
 - a **pre-cutover idempotency row** replayed after cutover (byte-identical `request_hash`, §7);
 - export/restore roundtrip (v3→v3) and snapshot/restore;
-- migrations 0001–0012 on a fresh DB and on a v2 DB with source reviews and knowledge rows;
+- migrations 0001–0013 on a fresh DB and on a v2 DB with source reviews and knowledge rows;
 - a concurrent CLI+MCP writer case (busy timeout, no lost update);
 - timezone/DST and ISO-week boundaries.
 
@@ -429,7 +435,7 @@ Binary size, RSS and startup are plausible for a static SQLite-linked ReleaseFas
 - All Go behavior covered by the golden corpus; no silent behavior drift.
 - `ztd check` and `check --bindings` pass on migrated and fresh databases.
 - `migrate verify` passes on the legacy copy; quarantine preserved.
-- Migrations 0001–0012 apply cleanly on fresh and existing DBs; `user_version` correct; `PRAGMA foreign_key_check` empty after 0009/0010.
+- Migrations 0001–0013 apply cleanly on fresh and existing DBs; `user_version` correct; `PRAGMA foreign_key_check` empty after 0009/0010.
 - 0010 preserves every `knowledge_records` row (count + field assertions) and `documents_fts` matches `documents`.
 - Export/restore roundtrips: v3→v3 native (format version 2); a format version 1 export is rejected with `unsupported_format`.
 - Byte-cap and truncation-boundary tests fail the build on regression; `tools/list` does not grow over the measured v2 baseline (pinned exposure config).

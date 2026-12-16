@@ -139,8 +139,9 @@ See [MCP](docs/mcp.md) for registration, tools and approval rules.
 ## Data
 
 The database is the only authority. Default path: `ZTD_DB` or
-`~/.ztd/ztd.db`. Pass `--db` to choose another file. Nothing reads
-`~/.ztd` unless you explicitly import a copy.
+`~/.ztd/ztd.db`. Pass `--db` to choose another file. Back up existing databases
+before upgrading: opening one applies migrations, and older binaries reject
+newer schemas.
 
 Scopes separate personal, open-source and client work inside one file. They
 are user configuration: `init` and `scope add` declare them, nothing is seeded
@@ -150,6 +151,43 @@ planning view over every declared scope; its default binding excludes
 `client:*` and `work` scopes, and a client scope is selected explicitly with
 `--scope`, `ZTD_SCOPES` or a `.ztd.json` hint. `--scope` narrows a command to
 one of them and is rejected when it is outside that view.
+
+### Independent workspaces
+
+Scopes filter tasks, but goals and reviews can span scopes. To keep those
+separate too, put `{"profile":"sample"}` in `.ztd/config.json` in a trusted
+workspace. Run from that directory and pass `--workspace` on **every** call:
+
+```sh
+ztd --workspace init --scope id=personal,kind=personal
+ztd --workspace status
+ztd --workspace capture "Check issue 42"
+ztd --workspace process --outcome work_items --title "Verify the fix" \
+  --external-ref '{"provider":"example","id":"42","url":"https://example.org/issues/42"}' \
+  "$CAPTURE_ID"
+ztd --workspace export
+```
+
+Use the ID from `capture` as `CAPTURE_ID`. The optional reference stays with
+the processed capture and each resulting task. Use `--project` for a local
+project. ZTD never contacts the tracker or changes its backlog.
+
+The profile is a name, not a path or Git branch. Use 1–64 lowercase ASCII
+letters, digits, `_` or `-`, starting with a letter; avoid reserved device
+names. Two workspaces naming the same profile intentionally share data.
+`--workspace` ignores `.ztd.json`, rejects missing or invalid configuration
+and will not combine with `--db`, `ZTD_DB` or `ZTD_SOURCES`. A work-only
+profile needs an explicit `--scope` or `ZTD_SCOPES` for bound commands.
+
+Each profile owns `~/.ztd/profiles/<profile>/ztd.db`, optional `sources.json`
+for `source apply`, and `backups/` for `export` (JSON) and `snapshot` (SQLite).
+Omit `--file` and `--out`. To recover into an empty destination, select the
+same profile and run `ztd --workspace restore --from /path/to/export.json`
+**instead of** `init`. Keep a separate copy of `sources.json`.
+
+This prevents accidental mixing, not access by someone with your OS account.
+Review the selected profile before starting an agent. Reconnect
+[`ztd --workspace mcp`](docs/mcp.md) after switching profiles.
 
 ## Commands
 

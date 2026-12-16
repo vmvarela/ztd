@@ -19,7 +19,7 @@ pub const capture_columns = "id, scope_id, source_id, external_id, external_revi
 
 pub const work_item_columns = "id, scope_id, area_id, project_id, context_id, title, " ++
     "origin_capture_id, lifecycle, waiting_on, due_at, closure_kind, closed_at, " ++
-    "resolution, revision, created_at, updated_at, custom_fields";
+    "resolution, revision, created_at, updated_at, custom_fields, external_ref";
 
 const lifecycle_order = "ORDER BY CASE lifecycle " ++
     "WHEN 'next' THEN 0 WHEN 'waiting' THEN 1 WHEN 'someday' THEN 2 ELSE 3 END, ";
@@ -79,8 +79,9 @@ fn fieldFromValue(comptime FieldT: type, comptime spec: domain.FieldSpec, a: std
             if (v == .null) break :blk null;
             const Child = @typeInfo(FieldT).optional.child;
             if (@typeInfo(Child) == .pointer) {
-                const p = try a.create(Child.child);
-                p.* = try entityFromValue(Child.child, spec.sub.?, a, v);
+                const Target = @typeInfo(Child).pointer.child;
+                const p = try a.create(Target);
+                p.* = try entityFromValue(Target, spec.sub.?, a, v);
                 break :blk p;
             }
             break :blk try entityFromValue(Child, spec.sub.?, a, v);
@@ -840,22 +841,7 @@ fn parseCaptureResult(a: std.mem.Allocator, result: []const u8) !domain.Capture 
 }
 
 fn captureFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Capture {
-    const cap = domain.Capture{
-        .id = try dup(a, jsonw.strField(v, "id") orelse ""),
-        .scope = try dup(a, jsonw.strField(v, "scope") orelse ""),
-        .source_id = try dup(a, jsonw.strField(v, "source_id") orelse ""),
-        .external_id = try dupOpt(a, jsonw.strField(v, "external_id")),
-        .external_revision = try dupOpt(a, jsonw.strField(v, "external_revision")),
-        .original_text = try dup(a, jsonw.strField(v, "original_text") orelse ""),
-        .content_hash = try dup(a, jsonw.strField(v, "content_hash") orelse ""),
-        .source_uri = try dupOpt(a, jsonw.strField(v, "source_uri")),
-        .occurred_at = try dupOpt(a, jsonw.strField(v, "occurred_at")),
-        .captured_at = try dup(a, jsonw.strField(v, "captured_at") orelse ""),
-        .state = try dup(a, jsonw.strField(v, "processing_state") orelse "pending"),
-        .review_after = try dupOpt(a, jsonw.strField(v, "review_after")),
-        .revision = jsonw.intField(v, "revision") orelse 0,
-    };
-    return cap;
+    return entityFromValue(domain.Capture, &domain.capture_specs, a, v);
 }
 
 // ------------------------------------------------------------- inbox
@@ -943,6 +929,45 @@ pub fn validateOutcome(o: domain.Outcome) !void {
     } else {
         return errors.invalid("unknown outcome kind \"{s}\"", .{o.kind});
     }
+    if (o.external_ref) |ref| {
+        if (!std.mem.eql(u8, o.kind, "work_items")) return errors.invalid("external_ref requires a work_items outcome", .{});
+        if (!validExternalRef(ref)) return errors.invalid("external_ref must contain a valid provider, id and HTTPS URL", .{});
+    }
+}
+
+fn validExternalRef(ref: domain.ExternalRef) bool {
+    if (ref.provider.len == 0 or ref.provider.len > 64 or ref.id.len == 0 or ref.id.len > 256 or ref.url.len > 2048) return false;
+    for (ref.provider) |ch| if (!((ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '-' or ch == '_')) return false;
+    for (ref.id) |ch| if (ch <= 0x20 or ch == 0x7f) return false;
+    for (ref.url) |ch| if (ch <= 0x20 or ch == 0x7f or ch == '\\' or ch == '"' or ch == '<' or ch == '>') return false;
+    const uri = std.Uri.parse(ref.url) catch return false;
+    return std.mem.eql(u8, uri.scheme, "https") and uri.host != null and !uri.host.?.isEmpty() and uri.user == null and uri.password == null;
+}
+
+test "process request omits absent external_ref and rejects unsafe references" {
+    const binding = domain.Binding{ .profile = "personal", .actor = "tester", .scopes = &.{"personal"} };
+    var aw = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer aw.deinit();
+    try writeProcessRequest(&aw.writer, .{
+        .binding = binding,
+        .key = "key",
+        .id = "C-1",
+        .outcome = .{ .kind = "work_items", .titles = &.{"synthetic"} },
+    }, "");
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "external_ref") == null);
+    try std.testing.expectError(error.Ztd, validateOutcome(.{
+        .kind = "work_items",
+        .titles = &.{"synthetic"},
+        .external_ref = .{ .provider = "github", .id = "59", .url = "javascript:alert(1)" },
+    }));
+    for ([_][]const u8{ "https:///missing-host", "https://user@host/path" }) |url| {
+        try std.testing.expectError(error.Ztd, validateOutcome(.{
+            .kind = "work_items",
+            .titles = &.{"synthetic"},
+            .external_ref = .{ .provider = "github", .id = "59", .url = url },
+        }));
+    }
+    try std.testing.expectEqual(errors.Family.invalid_input, errors.getFamily());
 }
 
 fn dueAfter(cap: domain.Capture, now: Timestamp) bool {
@@ -950,6 +975,45 @@ fn dueAfter(cap: domain.Capture, now: Timestamp) bool {
     const r = cap.review_after orelse return false;
     const t = timeutil.parseTime(r) catch return false;
     return t <= now;
+}
+
+test "process stores and replays structured external_ref on generated work items" {
+    var s = try Store.open(":memory:");
+    defer s.close();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    _ = try applyConfig(&s, a, &.{.{ .id = "personal", .kind = "personal" }}, &.{
+        .{ .id = "personal", .kind = "personal", .actor = "tester", .scopes = &.{"personal"} },
+    }, 1_700_000_000);
+    const b = domain.Binding{ .profile = "personal", .actor = "tester", .scopes = &.{"personal"} };
+    const cap = try capture(&s, a, .{ .binding = b, .key = "capture-key", .text = "synthetic" }, 1_700_000_000);
+    const cmd = ProcessCmd{
+        .binding = b,
+        .key = "process-key",
+        .id = cap.id,
+        .outcome = .{
+            .kind = "work_items",
+            .titles = &.{"synthetic task"},
+            .external_ref = .{
+                .provider = "github",
+                .id = "59",
+                .url = "https://github.com/vmvarela/ztd/issues/59",
+            },
+        },
+    };
+    const result = try process(&s, a, cmd, "", 1_700_000_000);
+    try std.testing.expectEqualStrings(
+        "{\"id\":\"59\",\"provider\":\"github\",\"url\":\"https://github.com/vmvarela/ztd/issues/59\"}",
+        result.work_items[0].external_ref_json.?,
+    );
+    const replay = try process(&s, a, cmd, "", 1_700_000_001);
+    try std.testing.expectEqualStrings(result.work_items[0].external_ref_json.?, replay.work_items[0].external_ref_json.?);
+    try std.testing.expectEqualStrings("59", replay.capture.outcome.?.external_ref.?.id);
+    const loaded = try getWorkItem(&s, a, b, result.work_items[0].id);
+    try std.testing.expectEqualStrings(result.work_items[0].external_ref_json.?, loaded.external_ref_json.?);
+    const moved = try moveWorkItem(&s, a, .{ .binding = b, .key = "move-key", .id = loaded.id, .target = "next" }, 1_700_000_002);
+    try std.testing.expectEqualStrings(loaded.external_ref_json.?, moved.external_ref_json.?);
 }
 
 pub fn process(s: *Store, a: std.mem.Allocator, cmd: ProcessCmd, decision: []const u8, now: Timestamp) !ProcessResult {
@@ -1000,6 +1064,14 @@ pub fn process(s: *Store, a: std.mem.Allocator, cmd: ProcessCmd, decision: []con
 
     var items = std.ArrayList(domain.WorkItem).empty;
     if (std.mem.eql(u8, cmd.outcome.kind, "work_items")) {
+        var external_ref_json: ?[]const u8 = null;
+        if (cmd.outcome.external_ref) |ref| {
+            var ref_aw = std.Io.Writer.Allocating.init(a);
+            var ref_obj = try jsonw.Obj.init(&ref_aw.writer);
+            try ref.write(&ref_obj);
+            try ref_obj.end();
+            external_ref_json = ref_aw.written();
+        }
         const date = try idDate(a, now);
         var prefix_buf: [16]u8 = undefined;
         const prefix = std.fmt.bufPrint(&prefix_buf, "T-{s}-", .{date}) catch unreachable;
@@ -1009,11 +1081,11 @@ pub fn process(s: *Store, a: std.mem.Allocator, cmd: ProcessCmd, decision: []con
             {
                 var ins = try s.db.prepare(
                     "INSERT INTO work_items (id, scope_id, area_id, project_id, context_id, title, origin_capture_id, " ++
-                        "lifecycle, waiting_on, due_at, closure_kind, closed_at, resolution, revision, created_at, updated_at, custom_fields) " ++
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, 'next', NULL, NULL, NULL, NULL, NULL, 1, ?, ?, '{}')",
+                        "lifecycle, waiting_on, due_at, closure_kind, closed_at, resolution, revision, created_at, updated_at, custom_fields, external_ref) " ++
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, 'next', NULL, NULL, NULL, NULL, NULL, 1, ?, ?, '{}', ?)",
                 );
                 defer ins.finalize();
-                try bindParams(ins, .{ id, cap.scope, cmd.outcome.area_id, cmd.outcome.project_id, cmd.outcome.context_id, title, cap.id, now_s, now_s });
+                try bindParams(ins, .{ id, cap.scope, cmd.outcome.area_id, cmd.outcome.project_id, cmd.outcome.context_id, title, cap.id, now_s, now_s, external_ref_json });
                 _ = try ins.step();
             }
             const item = domain.WorkItem{
@@ -1025,6 +1097,7 @@ pub fn process(s: *Store, a: std.mem.Allocator, cmd: ProcessCmd, decision: []con
                 .title = title,
                 .origin_capture_id = cap.id,
                 .lifecycle = "next",
+                .external_ref_json = external_ref_json,
                 .revision = 1,
                 .created_at = now_s,
                 .updated_at = now_s,
@@ -4558,7 +4631,7 @@ fn knownTable(name: []const u8) bool {
     return false;
 }
 
-pub fn restoreFrom(s: *Store, a: std.mem.Allocator, io: std.Io, from: []const u8) ![]const TableCount {
+pub fn restoreFrom(s: *Store, a: std.mem.Allocator, io: std.Io, from: []const u8, profile: ?[]const u8) ![]const TableCount {
     if (trimmed(from).len == 0) return errors.invalid("restore source is required", .{});
     const raw = std.Io.Dir.cwd().readFileAlloc(io, from, a, .limited(1 << 31)) catch |e|
         return errors.fail(.io_error, "read export: {s}", .{@errorName(e)});
@@ -4580,6 +4653,13 @@ pub fn restoreFrom(s: *Store, a: std.mem.Allocator, io: std.Io, from: []const u8
     const empty_tables = std.json.ObjectMap.init(a, &.{}, &.{}) catch return errors.fail(.io_error, "out of memory", .{});
     const tables_val = jsonw.field(doc, "tables") orelse std.json.Value{ .object = empty_tables };
     const tables_obj = if (tables_val == .object) tables_val.object else empty_tables;
+    if (profile) |id| {
+        const rows = tables_obj.get("profiles") orelse return errors.fail(.unsupported_format, "export is missing table profiles", .{});
+        if (rows != .array or rows.array.items.len != 1 or
+            !std.mem.eql(u8, jsonw.strField(rows.array.items[0], "id") orelse "", id) or
+            !std.mem.eql(u8, jsonw.strField(rows.array.items[0], "status") orelse "", "active"))
+            return errors.fail(.scope_denied, "export does not match the active profile", .{});
+    }
     for (canonical_tables) |def| {
         if (!tables_obj.contains(def.name)) {
             return errors.fail(.unsupported_format, "export is missing table {s}", .{def.name});

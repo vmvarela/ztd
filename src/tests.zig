@@ -7,6 +7,9 @@ test {
     _ = @import("domain.zig");
     _ = @import("docs.zig");
     _ = @import("cli.zig");
+    _ = @import("config.zig");
+    _ = @import("mcp.zig");
+    _ = @import("mcp_transport.zig");
     _ = @import("store/store.zig");
     _ = @import("store/core.zig");
 }

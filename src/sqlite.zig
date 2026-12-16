@@ -15,16 +15,17 @@ pub const Db = struct {
     /// asserts the v2 pragmas. The Go driver runs these per connection; a
     /// single-process CLI has one.
     pub fn open(path: [:0]const u8) errors.Ztd!Db {
-        if (std.mem.eql(u8, path, ":memory:")) {
-            return openRaw(path);
-        }
-        try checkHeader(path);
-        return openRaw(path);
+        var db = try connect(path, true);
+        errdefer db.close();
+        try db.configure();
+        return db;
     }
 
-    fn openRaw(path: [:0]const u8) errors.Ztd!Db {
+    pub fn connect(path: [:0]const u8, create: bool) errors.Ztd!Db {
+        if (!std.mem.eql(u8, path, ":memory:")) try checkHeader(path);
         var handle: ?*c.sqlite3 = null;
-        if (c.sqlite3_open(path, &handle) != c.SQLITE_OK) {
+        const flags: c_int = if (create) c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE else c.SQLITE_OPEN_READWRITE;
+        if (c.sqlite3_open_v2(path, &handle, flags, null) != c.SQLITE_OK) {
             if (handle) |h| {
                 defer _ = c.sqlite3_close(h);
                 const msg = std.mem.span(c.sqlite3_errmsg(h));
@@ -32,13 +33,14 @@ pub const Db = struct {
             }
             return errors.fail(.db_incompatible, "cannot open SQLite database", .{});
         }
-        var db = Db{ .handle = handle.? };
-        errdefer db.close();
+        return .{ .handle = handle.? };
+    }
+
+    pub fn configure(db: Db) errors.Ztd!void {
         try db.exec("PRAGMA busy_timeout = 5000");
         try db.exec("PRAGMA foreign_keys = ON");
         try db.exec("PRAGMA journal_mode = WAL");
         try db.exec("PRAGMA synchronous = FULL");
-        return db;
     }
 
     pub fn close(self: *Db) void {
