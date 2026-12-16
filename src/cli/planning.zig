@@ -6,6 +6,7 @@ const jsonw = @import("../json.zig");
 const domain = @import("../domain.zig");
 const documents = @import("../store/documents.zig");
 const focus_store = @import("../store/focus.zig");
+const goals = @import("../store/goals.zig");
 const planning = @import("../store/planning.zig");
 const reviews = @import("../store/reviews.zig");
 const routines = @import("../store/routines.zig");
@@ -32,7 +33,7 @@ pub fn cmdGoal(c: *Cli, args: []const []const u8) !void {
         const key = if (parsed.get("key", "").len > 0) parsed.get("key", "") else try c.newKey("goal");
         var opened = try c.bound(parsed.get("scope", ""));
         defer opened.st.close();
-        const goal = try planning.setGoal(&opened.st, c.arena, .{
+        const goal = try goals.setGoal(&opened.st, c.arena, .{
             .binding = opened.b,
             .key = key,
             .kind = parsed.get("kind", "primary"),
@@ -47,7 +48,7 @@ pub fn cmdGoal(c: *Cli, args: []const []const u8) !void {
         const parsed = try flags.parse(c.arena, rest, &specs);
         var opened = try c.bound(parsed.get("scope", ""));
         defer opened.st.close();
-        const goal = try planning.activeGoal(&opened.st, c.arena, opened.b);
+        const goal = try goals.activeGoal(&opened.st, c.arena, opened.b);
         var aw = Io.Writer.Allocating.init(c.arena);
         if (goal) |g| {
             var o = try jsonw.Obj.init(&aw.writer);
@@ -65,7 +66,7 @@ pub fn cmdGoal(c: *Cli, args: []const []const u8) !void {
         var opened = try c.bound(parsed.get("scope", ""));
         defer opened.st.close();
         const status: []const u8 = if (std.mem.eql(u8, sub, "complete")) "completed" else "cancelled";
-        const goal = try planning.setGoalStatus(&opened.st, c.arena, opened.b, status, c.nowSeconds());
+        const goal = try goals.setGoalStatus(&opened.st, c.arena, opened.b, status, c.nowSeconds());
         var aw = Io.Writer.Allocating.init(c.arena);
         var o = try jsonw.Obj.init(&aw.writer);
         try goal.write(&o);
@@ -100,9 +101,9 @@ pub fn cmdPrepare(c: *Cli, args: []const []const u8) !void {
 fn writePrepareText(c: *Cli, brief: domain.PlanBrief) !void {
     try c.out.print("Hoy — {s}\n", .{brief.date});
     if (brief.goal) |goal| try c.out.print("Meta: {s}\n", .{goal.statement});
-    if (brief.subgoals) |goals| {
-        for (goals[0..@min(goals.len, 3)]) |goal| try c.out.print("Submeta: {s}\n", .{goal.statement});
-        if (goals.len > 3) try c.out.print("  +{d} submetas más\n", .{goals.len - 3});
+    if (brief.subgoals) |subgoals| {
+        for (subgoals[0..@min(subgoals.len, 3)]) |goal| try c.out.print("Submeta: {s}\n", .{goal.statement});
+        if (subgoals.len > 3) try c.out.print("  +{d} submetas más\n", .{subgoals.len - 3});
     }
     if (brief.weekly_plan) |plan| {
         try c.out.print("Esta semana ({s})\n", .{plan.period});
@@ -211,7 +212,7 @@ pub fn cmdPlan(c: *Cli, args: []const []const u8) !void {
     const period = parsed.get("period", "");
     if (period.len == 0) return errors.invalid("--period is required", .{});
 
-    var items = std.ArrayList(planning.PlanItemCmd).empty;
+    var items = std.ArrayList(domain.PlanItem).empty;
     if (parsed.multi.get("item")) |raw_items| {
         for (raw_items.items, 0..) |raw, idx| {
             const colon = std.mem.indexOfScalar(u8, raw, ':') orelse

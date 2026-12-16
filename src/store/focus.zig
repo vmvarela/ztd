@@ -11,18 +11,6 @@ const records = @import("records.zig");
 const history = @import("history.zig");
 const work = @import("work.zig");
 
-pub fn scanCheckpoint(a: std.mem.Allocator, stmt: anytype) !domain.Checkpoint {
-    return records.scanEntity(domain.Checkpoint, &domain.checkpoint_specs, a, stmt);
-}
-
-fn checkpointFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Checkpoint {
-    return records.entityFromValue(domain.Checkpoint, &domain.checkpoint_specs, a, v);
-}
-
-fn focusFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.FocusSession {
-    return records.parseStored(domain.FocusSession, a, v);
-}
-
 const FocusStartCmd = struct { binding: domain.Binding, key: []const u8, item: []const u8 };
 const CheckpointCmd = struct {
     binding: domain.Binding,
@@ -78,7 +66,7 @@ fn lastCheckpoint(s: *Store, a: std.mem.Allocator, work_item_id: []const u8) !?d
     defer stmt.finalize();
     try shared.bindParams(stmt, .{work_item_id});
     if (!try stmt.step()) return null;
-    return try scanCheckpoint(a, stmt);
+    return try records.scan(domain.Checkpoint, a, stmt);
 }
 
 pub fn startFocus(s: *Store, a: std.mem.Allocator, cmd: FocusStartCmd, now: Timestamp) !history.FocusStartResult {
@@ -99,9 +87,9 @@ pub fn startFocus(s: *Store, a: std.mem.Allocator, cmd: FocusStartCmd, now: Time
         const fv = jsonw.field(parsed.value, "focus") orelse return errors.fail(.io_error, "stored result is unreadable", .{});
         var cps = std.ArrayList(domain.Checkpoint).empty;
         if (jsonw.arrField(parsed.value, "checkpoints")) |list| {
-            for (list) |v| try cps.append(a, try checkpointFromValue(a, v));
+            for (list) |v| try cps.append(a, try records.decode(domain.Checkpoint, a, v));
         }
-        return .{ .focus = try focusFromValue(a, fv), .checkpoints = cps.items };
+        return .{ .focus = try records.parseStored(domain.FocusSession, a, fv), .checkpoints = cps.items };
     }
     const item = try work.getWorkItem(s, a, cmd.binding, cmd.item);
     if (!std.mem.eql(u8, item.lifecycle, "next")) {
@@ -160,7 +148,7 @@ pub fn recordCheckpoint(s: *Store, a: std.mem.Allocator, cmd: CheckpointCmd, now
         try s.commit();
         const parsed = std.json.parseFromSlice(std.json.Value, a, stored, .{}) catch
             return errors.fail(.io_error, "stored result is unreadable", .{});
-        return checkpointFromValue(a, parsed.value);
+        return records.decode(domain.Checkpoint, a, parsed.value);
     }
     const item = try work.getWorkItem(s, a, cmd.binding, cmd.item);
     if (std.mem.eql(u8, item.lifecycle, "archived")) {
@@ -236,7 +224,7 @@ pub fn finishFocus(s: *Store, a: std.mem.Allocator, cmd: FocusFinishCmd, now: Ti
         try s.commit();
         const parsed = std.json.parseFromSlice(std.json.Value, a, stored, .{}) catch
             return errors.fail(.io_error, "stored result is unreadable", .{});
-        return focusFromValue(a, parsed.value);
+        return records.parseStored(domain.FocusSession, a, parsed.value);
     }
     var focus = domain.FocusSession{ .id = "", .profile = "", .actor = "", .work_item_id = "", .started_at = "" };
     var revision: i64 = 0;

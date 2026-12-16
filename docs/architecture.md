@@ -19,7 +19,8 @@ SQL and transaction boundaries. For example, `cli/sources.zig` and
 |---|---|---|
 | Profiles, scopes, contexts and projects | `setup.zig` | `registry.zig` |
 | Capture, process, move and trace | `tasks.zig` | `inbox.zig`, `work.zig`, `trace.zig` |
-| Goals, plans, focus and reviews | `planning.zig` | `planning.zig`, `focus.zig`, `reviews.zig`, `routines.zig` |
+| Goals and plans | `planning.zig` | `goals.zig`, `planning.zig` |
+| Focus, reviews and routines | `planning.zig` | `focus.zig`, `reviews.zig`, `routines.zig` |
 | Documents and links | `documents.zig` | `documents.zig` |
 | Source reviews and directory scans | `sources.zig` | `sources.zig`, `directory.zig` |
 | Integrity, export and restore | `maintenance.zig` | `check.zig`, `backup.zig` |
@@ -30,8 +31,10 @@ Within `src/`:
   resolves the binding and writes the CLI envelope.
 - `mcp.zig` owns stdio, sessions and cancellation. `mcp/tools.zig` maps tool
   arguments and results. Tool schemas and prompts live in `mcp/assets/`.
-- `domain.zig` defines entities and their JSON shapes. `json.zig` handles
-  canonical encoding for request hashes. `compact.zig` bounds response sizes.
+- Each entity in `domain.zig` owns its `fields`. Their order determines JSON
+  output; `json_key` overrides a name and `column` indexes the SQL projection.
+  `schema.zig` checks these mappings at compile time and writes entity JSON.
+  `json.zig` handles canonical request hashes. `compact.zig` bounds responses.
 - `store/history.zig` records events, links and idempotency results.
   `store/records.zig` decodes rows and stored JSON. `store/store.zig` owns
   connections, migrations and ID sequences. `sqlite.zig` wraps the vendored

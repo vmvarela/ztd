@@ -40,15 +40,6 @@ fn validDocumentSlug(slug: []const u8) bool {
     return true;
 }
 
-fn scanDocument(a: std.mem.Allocator, stmt: anytype) !domain.Document {
-    return records.scanEntity(domain.Document, &domain.document_specs, a, stmt);
-}
-
-fn documentFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Document {
-    if (jsonw.strField(v, "id") == null) return errors.invalid("document result is missing id", .{});
-    return records.entityFromValue(domain.Document, &domain.document_specs, a, v);
-}
-
 const DocumentCmd = struct {
     binding: domain.Binding,
     scope: []const u8 = "",
@@ -159,13 +150,7 @@ fn putDocumentInTransaction(s: *Store, a: std.mem.Allocator, cmd: DocumentCmd, n
     }
     try registry.requireScopeDeclared(s, scope);
 
-    var existing: ?domain.Document = null;
-    {
-        var q = try s.db.prepare("SELECT " ++ document_columns ++ " FROM documents WHERE scope_id = ? AND kind = ? AND slug = ?");
-        defer q.finalize();
-        try shared.bindParams(q, .{ scope, cmd.kind, cmd.slug });
-        if (try q.step()) existing = try scanDocument(a, q);
-    }
+    const existing = try findDocument(s, a, scope, cmd.kind, cmd.slug);
 
     const now_s = try shared.fmtTs(a, now);
     const event: []const u8 = if (existing) |e| blk: {
@@ -239,27 +224,26 @@ fn putDocumentInTransaction(s: *Store, a: std.mem.Allocator, cmd: DocumentCmd, n
             optionalEqual(e.approved_by, approved_by) and optionalEqual(e.approved_at, approved_at)) return e;
     };
 
-    var out: domain.Document = undefined;
-    if (existing) |e| {
-        out = .{
-            .id = e.id,
-            .scope = e.scope,
-            .kind = e.kind,
-            .slug = e.slug,
-            .title = try shared.dup(a, cmd.title),
-            .body = try shared.dup(a, cmd.body),
-            .status = try shared.dup(a, cmd.status),
-            .revision = e.revision + 1,
-            .created_at = e.created_at,
-            .updated_at = now_s,
-            .record_kind = rec_kind,
-            .rationale = rationale,
-            .options_json = options,
-            .approved_by = approved_by,
-            .approved_at = approved_at,
-            .valid_from = valid_from,
-            .supersedes_id = e.supersedes_id,
-        };
+    const out: domain.Document = .{
+        .id = if (existing) |e| e.id else try std.fmt.allocPrint(a, "doc:{s}:{s}:{s}", .{ scope, cmd.kind, cmd.slug }),
+        .scope = if (existing) |e| e.scope else try shared.dup(a, scope),
+        .kind = if (existing) |e| e.kind else try shared.dup(a, cmd.kind),
+        .slug = if (existing) |e| e.slug else try shared.dup(a, cmd.slug),
+        .title = try shared.dup(a, cmd.title),
+        .body = try shared.dup(a, cmd.body),
+        .status = try shared.dup(a, cmd.status),
+        .revision = if (existing) |e| e.revision + 1 else 1,
+        .created_at = if (existing) |e| e.created_at else now_s,
+        .updated_at = now_s,
+        .record_kind = rec_kind,
+        .rationale = rationale,
+        .options_json = options,
+        .approved_by = approved_by,
+        .approved_at = approved_at,
+        .valid_from = valid_from,
+        .supersedes_id = if (existing) |e| e.supersedes_id else null,
+    };
+    if (existing != null) {
         var up = try s.db.prepare(
             "UPDATE documents SET title = ?, body = ?, status = ?, revision = ?, updated_at = ?, record_kind = ?, " ++
                 "rationale = ?, options_json = ?, approved_by = ?, approved_at = ?, valid_from = ? " ++
@@ -269,25 +253,6 @@ fn putDocumentInTransaction(s: *Store, a: std.mem.Allocator, cmd: DocumentCmd, n
         try shared.bindParams(up, .{ out.title, out.body, out.status, out.revision, out.updated_at, out.record_kind, out.rationale, out.options_json, out.approved_by, out.approved_at, out.valid_from, out.id, scope, cmd.kind, cmd.slug });
         _ = try up.step();
     } else {
-        const id = try std.fmt.allocPrint(a, "doc:{s}:{s}:{s}", .{ scope, cmd.kind, cmd.slug });
-        out = .{
-            .id = id,
-            .scope = try shared.dup(a, scope),
-            .kind = try shared.dup(a, cmd.kind),
-            .slug = try shared.dup(a, cmd.slug),
-            .title = try shared.dup(a, cmd.title),
-            .body = try shared.dup(a, cmd.body),
-            .status = try shared.dup(a, cmd.status),
-            .revision = 1,
-            .created_at = now_s,
-            .updated_at = now_s,
-            .record_kind = rec_kind,
-            .rationale = rationale,
-            .options_json = options,
-            .approved_by = approved_by,
-            .approved_at = approved_at,
-            .valid_from = valid_from,
-        };
         var ins = try s.db.prepare(
             "INSERT INTO documents (id, scope_id, kind, slug, title, body, status, revision, created_at, updated_at, " ++
                 "record_kind, rationale, options_json, approved_by, approved_at, valid_from) " ++
@@ -366,10 +331,19 @@ fn addDocumentEvidence(s: *Store, a: std.mem.Allocator, doc_id: []const u8, scop
     }
 }
 
+fn findDocument(s: *Store, a: std.mem.Allocator, scope: []const u8, kind: []const u8, slug: []const u8) !?domain.Document {
+    var q = try s.db.prepare("SELECT " ++ document_columns ++ " FROM documents WHERE scope_id = ? AND kind = ? AND slug = ?");
+    defer q.finalize();
+    try shared.bindParams(q, .{ scope, kind, slug });
+    if (!try q.step()) return null;
+    return try records.scan(domain.Document, a, q);
+}
+
 fn docFromStored(a: std.mem.Allocator, stored: []const u8) !domain.Document {
     const parsed = std.json.parseFromSlice(std.json.Value, a, stored, .{}) catch
         return errors.invalid("stored document result is not valid JSON", .{});
-    return try documentFromValue(a, parsed.value);
+    if (jsonw.strField(parsed.value, "id") == null) return errors.invalid("document result is missing id", .{});
+    return records.decode(domain.Document, a, parsed.value);
 }
 
 pub fn getDocument(s: *Store, a: std.mem.Allocator, b: domain.Binding, kind: []const u8, slug: []const u8, scope: []const u8) !domain.Document {
@@ -395,7 +369,7 @@ pub fn getDocument(s: *Store, a: std.mem.Allocator, b: domain.Binding, kind: []c
     try q.bindText(idx, kind);
     try q.bindText(idx + 1, slug);
     if (!try q.step()) return errors.fail(.not_found, "document {s}/{s} not found", .{ kind, slug });
-    const doc = try scanDocument(a, q);
+    const doc = try records.scan(domain.Document, a, q);
     if (try q.step()) {
         return errors.fail(.conflict, "document {s}/{s} exists in multiple bound scopes; specify scope", .{ kind, slug });
     }
@@ -416,7 +390,7 @@ pub fn listDocuments(s: *Store, a: std.mem.Allocator, b: domain.Binding, kind: [
         idx += 1;
     }
     var out: std.ArrayList(domain.Document) = .empty;
-    while (try q.step()) try out.append(a, try scanDocument(a, q));
+    while (try q.step()) try out.append(a, try records.scan(domain.Document, a, q));
     return out.items;
 }
 
@@ -580,13 +554,7 @@ pub fn proposeLearning(s: *Store, a: std.mem.Allocator, cmd: LearnCmd, now: Time
     }
 
     const scope = cmd.binding.scopes[0];
-    var existing: ?domain.Document = null;
-    {
-        var q = try s.db.prepare("SELECT " ++ document_columns ++ " FROM documents WHERE scope_id = ? AND kind = ? AND slug = ?");
-        defer q.finalize();
-        try shared.bindParams(q, .{ scope, "knowledge", cmd.slug });
-        if (try q.step()) existing = try scanDocument(a, q);
-    }
+    const existing = try findDocument(s, a, scope, "knowledge", cmd.slug);
     const want_title = if (cmd.title.len > 0) cmd.title else cmd.slug;
     if (existing) |e| {
         if (!std.mem.eql(u8, e.status, "draft")) {
@@ -663,7 +631,7 @@ pub fn searchDocumentsBy(
     var out: std.ArrayList(DocumentSearchHit) = .empty;
     while (try q.step()) {
         try out.append(a, .{
-            .document = try scanDocument(a, q),
+            .document = try records.scan(domain.Document, a, q),
             .rank = q.real(17),
             .snippet = try shared.dup(a, q.text(18)),
         });

@@ -382,10 +382,6 @@ fn sameProjectConfig(p: domain.Project, cmd: ProjectCmd, scope: []const u8) bool
         std.mem.eql(u8, p.clone_path, cmd.clone_path);
 }
 
-fn scanProjectRow(a: std.mem.Allocator, stmt: anytype) !domain.Project {
-    return records.scanEntity(domain.Project, &domain.project_specs, a, stmt);
-}
-
 const project_columns = "id, scope_id, area_id, desired_outcome, status, repo_url, clone_path, revision";
 
 pub fn addProject(s: *Store, a: std.mem.Allocator, cmd: ProjectCmd, now: Timestamp) !domain.Project {
@@ -399,7 +395,7 @@ pub fn addProject(s: *Store, a: std.mem.Allocator, cmd: ProjectCmd, now: Timesta
         defer q.finalize();
         try shared.bindParams(q, .{cmd.id});
         if (try q.step()) {
-            const existing = try scanProjectRow(a, q);
+            const existing = try records.scan(domain.Project, a, q);
             if (!sameProjectConfig(existing, cmd, scope)) {
                 return errors.fail(.conflict, "project {s} already exists with a different configuration", .{cmd.id});
             }
@@ -436,7 +432,7 @@ pub fn listProjects(s: *Store, a: std.mem.Allocator, b: domain.Binding) ![]const
     defer q.finalize();
     _ = try shared.scopeArgs(q, 1, b);
     var out: std.ArrayList(domain.Project) = .empty;
-    while (try q.step()) try out.append(a, try scanProjectRow(a, q));
+    while (try q.step()) try out.append(a, try records.scan(domain.Project, a, q));
     return out.items;
 }
 
@@ -448,5 +444,5 @@ pub fn getProject(s: *Store, a: std.mem.Allocator, b: domain.Binding, id: []cons
     try shared.bindParams(q, .{id});
     _ = try shared.scopeArgs(q, 2, b);
     if (!try q.step()) return errors.fail(.not_found, "project {s} not found", .{id});
-    return try scanProjectRow(a, q);
+    return try records.scan(domain.Project, a, q);
 }

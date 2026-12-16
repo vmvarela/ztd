@@ -10,184 +10,13 @@ const shared = @import("shared.zig");
 const records = @import("records.zig");
 const history = @import("history.zig");
 const registry = @import("registry.zig");
+const goals = @import("goals.zig");
 const work = @import("work.zig");
-const focus = @import("focus.zig");
 const reviews = @import("reviews.zig");
 const sources = @import("sources.zig");
 const trace = @import("trace.zig");
 
-const goal_columns = "id, profile_id, kind, start_on, end_on, statement, status";
-
-const GoalCmd = struct {
-    binding: domain.Binding,
-    key: []const u8,
-    kind: []const u8,
-    start_on: []const u8 = "",
-    end_on: []const u8 = "",
-    statement: []const u8,
-};
-
-fn writeGoalRequest(w: *std.Io.Writer, cmd: GoalCmd) !void {
-    var o = try jsonw.Obj.init(w);
-    try history.writeBinding(&o, cmd.binding);
-    try o.str("Key", cmd.key);
-    try o.str("Kind", cmd.kind);
-    try o.str("StartOn", cmd.start_on);
-    try o.str("EndOn", cmd.end_on);
-    try o.str("Statement", cmd.statement);
-    try o.end();
-}
-
-fn scanGoal(a: std.mem.Allocator, stmt: anytype) !domain.Goal {
-    return records.scanEntity(domain.Goal, &domain.goal_specs, a, stmt);
-}
-
-fn goalFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Goal {
-    return records.parseStored(domain.Goal, a, v);
-}
-
-pub fn setGoal(s: *Store, a: std.mem.Allocator, cmd_in: GoalCmd, now: Timestamp) !domain.Goal {
-    try shared.validateBinding(cmd_in.binding);
-    try shared.requireKey(cmd_in.key);
-    if (!std.mem.eql(u8, cmd_in.kind, "primary") and !std.mem.eql(u8, cmd_in.kind, "subgoal")) {
-        return errors.invalid("goal kind must be primary or subgoal", .{});
-    }
-    if (shared.trimmed(cmd_in.statement).len == 0) return errors.invalid("goal statement is required", .{});
-    var cmd = cmd_in;
-    if (cmd.start_on.len == 0) {
-        var dbuf: [10]u8 = undefined;
-        cmd.start_on = try shared.dup(a, timeutil.localDate(now, &dbuf));
-    }
-    _ = timeutil.parseDate(cmd.start_on) catch return errors.invalid("start_on must be YYYY-MM-DD", .{});
-    if (cmd.end_on.len > 0) {
-        _ = timeutil.parseDate(cmd.end_on) catch return errors.invalid("end_on must be YYYY-MM-DD", .{});
-    }
-    var aw = std.Io.Writer.Allocating.init(a);
-    try writeGoalRequest(&aw.writer, cmd);
-    const hash = store.sha256hex(aw.written());
-    const now_s = try shared.fmtTs(a, now);
-
-    try s.begin();
-    errdefer s.rollback();
-    if (try history.lookupIdemStmt(s, a, "goal", cmd.key, &hash)) |stored| {
-        try s.commit();
-        const parsed = std.json.parseFromSlice(std.json.Value, a, stored, .{}) catch
-            return errors.fail(.io_error, "stored result is unreadable", .{});
-        return goalFromValue(a, parsed.value);
-    }
-    {
-        var stmt = try s.db.prepare("SELECT 1 FROM profiles WHERE id = ?");
-        defer stmt.finalize();
-        try shared.bindParams(stmt, .{cmd.binding.profile});
-        if (!try stmt.step()) return errors.fail(.not_found, "profile {s} does not exist", .{cmd.binding.profile});
-    }
-    if (std.mem.eql(u8, cmd.kind, "primary")) {
-        var stmt = try s.db.prepare(
-            "SELECT id FROM goals WHERE profile_id = ? AND kind = 'primary' AND status = 'active' LIMIT 1",
-        );
-        defer stmt.finalize();
-        try shared.bindParams(stmt, .{cmd.binding.profile});
-        if (try stmt.step()) {
-            return errors.fail(.conflict, "profile {s} already has active primary goal {s}", .{ cmd.binding.profile, stmt.text(0) });
-        }
-    }
-    const date = try shared.idDate(a, now);
-    const seq = try store.nextDailySeq(s.db, "goals", try std.fmt.allocPrint(a, "G-{s}-", .{date}));
-    const id = try std.fmt.allocPrint(a, "G-{s}-{d:0>3}", .{ date, @as(u32, @intCast(seq)) });
-    {
-        var ins = try s.db.prepare(
-            "INSERT INTO goals (id, profile_id, kind, start_on, end_on, statement, status, created_at, updated_at) " ++
-                "VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)",
-        );
-        defer ins.finalize();
-        try shared.bindParams(ins, .{ id, cmd.binding.profile, cmd.kind, cmd.start_on, if (cmd.end_on.len == 0) null else cmd.end_on, cmd.statement, now_s, now_s });
-        _ = try ins.step();
-    }
-    const goal = domain.Goal{
-        .id = id,
-        .profile_id = cmd.binding.profile,
-        .kind = cmd.kind,
-        .start_on = cmd.start_on,
-        .end_on = if (cmd.end_on.len == 0) null else cmd.end_on,
-        .statement = cmd.statement,
-        .status = "active",
-    };
-    try history.insertHistory(s, a, "goal", id, "created", "", cmd.binding.profile, 1, .{ .goal = goal }, now);
-    try history.writeIdem(s, a, "goal", cmd.key, &hash, .{ .goal = goal }, now);
-    try s.commit();
-    return goal;
-}
-
-pub fn activeGoal(s: *Store, a: std.mem.Allocator, b: domain.Binding) !?domain.Goal {
-    try shared.validateBinding(b);
-    var stmt = try s.db.prepare(
-        "SELECT " ++ goal_columns ++ " FROM goals WHERE profile_id = ? AND kind = 'primary' AND status = 'active' LIMIT 1",
-    );
-    defer stmt.finalize();
-    try shared.bindParams(stmt, .{b.profile});
-    if (!try stmt.step()) return null;
-    return try scanGoal(a, stmt);
-}
-
-fn activeSubgoals(s: *Store, a: std.mem.Allocator, profile: []const u8) ![]const domain.Goal {
-    var stmt = try s.db.prepare(
-        "SELECT " ++ goal_columns ++ " FROM goals WHERE profile_id = ? AND kind = 'subgoal' AND status = 'active' " ++
-            "ORDER BY start_on ASC, id ASC",
-    );
-    defer stmt.finalize();
-    try shared.bindParams(stmt, .{profile});
-    var goals: std.ArrayList(domain.Goal) = .empty;
-    while (try stmt.step()) try goals.append(a, try scanGoal(a, stmt));
-    return goals.items;
-}
-
-fn primaryGoal(s: *Store, a: std.mem.Allocator, profile: []const u8) !?domain.Goal {
-    var stmt = try s.db.prepare(
-        "SELECT " ++ goal_columns ++ " FROM goals WHERE profile_id = ? AND kind = 'primary' AND status = 'active' " ++
-            "ORDER BY created_at DESC, id DESC LIMIT 1",
-    );
-    defer stmt.finalize();
-    try shared.bindParams(stmt, .{profile});
-    if (!try stmt.step()) return null;
-    return try scanGoal(a, stmt);
-}
-
-pub fn setGoalStatus(s: *Store, a: std.mem.Allocator, b: domain.Binding, status: []const u8, now: Timestamp) !domain.Goal {
-    try shared.validateBinding(b);
-    if (!std.mem.eql(u8, status, "completed") and !std.mem.eql(u8, status, "cancelled")) {
-        return errors.invalid("goal status must be completed or cancelled, got \"{s}\"", .{status});
-    }
-    const verb: []const u8 = if (std.mem.eql(u8, status, "completed")) "complete" else "cancel";
-    const goal = (try primaryGoal(s, a, b.profile)) orelse
-        return errors.fail(.not_found, "profile {s} has no primary goal to {s}", .{ b.profile, verb });
-    if (std.mem.eql(u8, goal.status, status)) return goal;
-    if (!std.mem.eql(u8, goal.status, "active")) {
-        return errors.fail(.invalid_transition, "goal {s} is {s}; cannot mark it {s}", .{ goal.id, goal.status, status });
-    }
-    const now_s = try shared.fmtTs(a, now);
-    try s.begin();
-    errdefer s.rollback();
-    {
-        var upd = try s.db.prepare("UPDATE goals SET status = ?, updated_at = ? WHERE id = ? AND status = 'active'");
-        defer upd.finalize();
-        try shared.bindParams(upd, .{ status, now_s, goal.id });
-        _ = try upd.step();
-        if (s.db.changes() != 1) return errors.fail(.conflict, "goal {s} changed concurrently", .{goal.id});
-    }
-    var out = goal;
-    out.status = status;
-    try history.insertHistory(s, a, "goal", goal.id, status, "", b.profile, 2, .{ .goal = out }, now);
-    try s.commit();
-    return out;
-}
-
 const plan_columns = "id, profile_id, kind, period, status, revision, created_at, updated_at";
-
-pub const PlanItemCmd = struct {
-    work_item_id: []const u8,
-    role: []const u8,
-    position: i64,
-};
 
 const CommitPlanCmd = struct {
     binding: domain.Binding,
@@ -195,7 +24,7 @@ const CommitPlanCmd = struct {
     kind: []const u8,
     period: []const u8,
     expected: i64 = 0,
-    items: []const PlanItemCmd = &.{},
+    items: []const domain.PlanItem = &.{},
     override_id: []const u8 = "",
 };
 
@@ -220,14 +49,6 @@ fn writeCommitPlanRequest(w: *std.Io.Writer, cmd: CommitPlanCmd, decision: []con
     try o.end();
 }
 
-fn scanPlan(a: std.mem.Allocator, stmt: anytype) !domain.Plan {
-    return records.scanEntity(domain.Plan, &domain.plan_specs, a, stmt);
-}
-
-fn planFromValue(a: std.mem.Allocator, v: std.json.Value) !domain.Plan {
-    return records.parseStored(domain.Plan, a, v);
-}
-
 fn loadPlan(s: *Store, a: std.mem.Allocator, profile: []const u8, kind: []const u8, period: []const u8) !?domain.Plan {
     var stmt = try s.db.prepare(
         "SELECT " ++ plan_columns ++ " FROM plans WHERE profile_id = ? AND kind = ? AND period = ?",
@@ -235,7 +56,7 @@ fn loadPlan(s: *Store, a: std.mem.Allocator, profile: []const u8, kind: []const 
     defer stmt.finalize();
     try shared.bindParams(stmt, .{ profile, kind, period });
     if (!try stmt.step()) return null;
-    var plan = try scanPlan(a, stmt);
+    var plan = try records.scan(domain.Plan, a, stmt);
     var items = std.ArrayList(domain.PlanItem).empty;
     var q = try s.db.prepare(
         "SELECT work_item_id, role, position FROM plan_items WHERE plan_id = ? ORDER BY position ASC",
@@ -251,6 +72,35 @@ fn loadPlan(s: *Store, a: std.mem.Allocator, profile: []const u8, kind: []const 
     }
     plan.items = items.items;
     return plan;
+}
+
+fn visiblePlanItems(s: *Store, a: std.mem.Allocator, b: domain.Binding, items: []const domain.PlanItem) ![]const domain.PlanItem {
+    var visible = std.ArrayList(domain.PlanItem).empty;
+    for (items) |item| {
+        if (try trace.entityVisible(s, b, "work_item", item.work_item_id)) try visible.append(a, item);
+    }
+    return visible.items;
+}
+
+fn lifecycleItems(s: *Store, a: std.mem.Allocator, b: domain.Binding, lifecycle: []const u8) ![]const domain.WorkItem {
+    const clause = try shared.scopeFilter(a, b.scopes.len);
+    const sql = try std.fmt.allocPrint(a, "SELECT " ++ work.work_item_columns ++ " FROM work_items WHERE lifecycle = ? AND scope_id IN ({s}) " ++
+        "ORDER BY updated_at DESC, id ASC LIMIT 10", .{clause});
+    var stmt = try s.db.prepare(sql);
+    defer stmt.finalize();
+    try stmt.bindText(1, lifecycle);
+    _ = try shared.scopeArgs(stmt, 2, b);
+    var items: std.ArrayList(domain.WorkItem) = .empty;
+    while (try stmt.step()) try items.append(a, try records.scan(domain.WorkItem, a, stmt));
+    return items.items;
+}
+
+fn requireVisiblePlanItems(s: *Store, b: domain.Binding, items: []const domain.PlanItem) !void {
+    for (items) |item| {
+        if (!try trace.entityVisible(s, b, "work_item", item.work_item_id)) {
+            return errors.fail(.scope_denied, "plan contains items outside this binding", .{});
+        }
+    }
 }
 
 pub fn prepare(s: *Store, a: std.mem.Allocator, b: domain.Binding, date_in: []const u8, now: Timestamp, full: bool) !domain.PlanBrief {
@@ -274,17 +124,15 @@ pub fn prepare(s: *Store, a: std.mem.Allocator, b: domain.Binding, date_in: []co
         .next = &.{},
         .waiting = &.{},
     };
-    brief.goal = try activeGoal(s, a, b);
+    brief.goal = try goals.activeGoal(s, a, b);
     if (full) {
-        brief.subgoals = try activeSubgoals(s, a, b.profile);
+        brief.subgoals = try goals.activeSubgoals(s, a, b.profile);
         var week_buf: [8]u8 = undefined;
         const week = timeutil.fmtIsoWeek(try timeutil.parseDate(date), &week_buf);
         if (try loadPlan(s, a, b.profile, "weekly", week)) |p| {
-            var visible = std.ArrayList(domain.PlanItem).empty;
+            const visible = try visiblePlanItems(s, a, b, p.items);
             var rocks = std.ArrayList(domain.WorkItem).empty;
-            for (p.items) |it| {
-                if (!try trace.entityVisible(s, b, "work_item", it.work_item_id)) continue;
-                try visible.append(a, it);
+            for (visible) |it| {
                 if (!std.mem.eql(u8, it.role, "big_rock")) continue;
                 const item = work.getWorkItem(s, a, b, it.work_item_id) catch |e| {
                     if (errors.getFamily() == .not_found) continue;
@@ -293,7 +141,7 @@ pub fn prepare(s: *Store, a: std.mem.Allocator, b: domain.Binding, date_in: []co
                 try rocks.append(a, item);
             }
             var scoped = p;
-            scoped.items = visible.items;
+            scoped.items = visible;
             brief.weekly_plan = scoped;
             brief.weekly_items = rocks.items;
         }
@@ -301,12 +149,8 @@ pub fn prepare(s: *Store, a: std.mem.Allocator, b: domain.Binding, date_in: []co
     const registered = try sources.listSources(s, a, b);
     if (registered.len > 0) brief.sources = registered;
     if (try loadPlan(s, a, b.profile, "daily", date)) |p| {
-        var visible = std.ArrayList(domain.PlanItem).empty;
-        for (p.items) |it| {
-            if (try trace.entityVisible(s, b, "work_item", it.work_item_id)) try visible.append(a, it);
-        }
         var scoped = p;
-        scoped.items = visible.items;
+        scoped.items = try visiblePlanItems(s, a, b, p.items);
         brief.plan = scoped;
         var mits = std.ArrayList(domain.WorkItem).empty;
         var cps = std.ArrayList(domain.Checkpoint).empty;
@@ -323,28 +167,13 @@ pub fn prepare(s: *Store, a: std.mem.Allocator, b: domain.Binding, date_in: []co
             );
             defer q.finalize();
             try shared.bindParams(q, .{item.id});
-            if (try q.step()) try cps.append(a, try focus.scanCheckpoint(a, q));
+            if (try q.step()) try cps.append(a, try records.scan(domain.Checkpoint, a, q));
         }
         brief.mits = mits.items;
         if (cps.items.len > 0) brief.checkpoints = cps.items;
     }
-    var next = std.ArrayList(domain.WorkItem).empty;
-    var waiting = std.ArrayList(domain.WorkItem).empty;
-    for ([_][]const u8{ "next", "waiting" }) |lc| {
-        const clause = try shared.scopeFilter(a, b.scopes.len);
-        const sql = try std.fmt.allocPrint(a, "SELECT " ++ work.work_item_columns ++ " FROM work_items WHERE lifecycle = ? AND scope_id IN ({s}) " ++
-            "ORDER BY updated_at DESC, id ASC LIMIT 10", .{clause});
-        var stmt = try s.db.prepare(sql);
-        defer stmt.finalize();
-        try stmt.bindText(1, lc);
-        _ = try shared.scopeArgs(stmt, 2, b);
-        while (try stmt.step()) {
-            const item = try work.scanWorkItem(a, stmt);
-            if (std.mem.eql(u8, lc, "next")) try next.append(a, item) else try waiting.append(a, item);
-        }
-    }
-    brief.next = next.items;
-    brief.waiting = waiting.items;
+    brief.next = try lifecycleItems(s, a, b, "next");
+    brief.waiting = try lifecycleItems(s, a, b, "waiting");
     return brief;
 }
 
@@ -459,11 +288,8 @@ pub fn commitPlan(s: *Store, a: std.mem.Allocator, cmd: CommitPlanCmd, decision:
     if (try history.lookupIdemStmt(s, a, "commit_plan", cmd.key, &hash)) |stored| {
         const parsed = std.json.parseFromSlice(std.json.Value, a, stored, .{}) catch
             return errors.fail(.io_error, "stored result is unreadable", .{});
-        const plan = try planFromValue(a, parsed.value);
-        for (plan.items) |it| {
-            if (!try trace.entityVisible(s, cmd.binding, "work_item", it.work_item_id))
-                return errors.fail(.scope_denied, "plan contains items outside this binding", .{});
-        }
+        const plan = try records.parseStored(domain.Plan, a, parsed.value);
+        try requireVisiblePlanItems(s, cmd.binding, plan.items);
         try s.commit();
         return plan;
     }
@@ -472,10 +298,7 @@ pub fn commitPlan(s: *Store, a: std.mem.Allocator, cmd: CommitPlanCmd, decision:
         if (cmd.expected != p.revision) {
             return errors.fail(.stale_revision, "plan {s} is at revision {d}, expected {d}", .{ p.id, p.revision, cmd.expected });
         }
-        for (p.items) |it| {
-            if (!try trace.entityVisible(s, cmd.binding, "work_item", it.work_item_id))
-                return errors.fail(.scope_denied, "plan contains items outside this binding", .{});
-        }
+        try requireVisiblePlanItems(s, cmd.binding, p.items);
     } else if (cmd.expected != 0) {
         return errors.fail(.stale_revision, "no plan exists for profile {s} {s} {s}, so expected must be 0", .{ cmd.binding.profile, cmd.kind, cmd.period });
     }
@@ -544,7 +367,7 @@ pub fn commitPlan(s: *Store, a: std.mem.Allocator, cmd: CommitPlanCmd, decision:
         try shared.bindParams(del, .{plan_id});
         _ = try del.step();
     }
-    var items = std.ArrayList(domain.PlanItem).empty;
+    plan.items = try a.dupe(domain.PlanItem, cmd.items);
     for (cmd.items) |it| {
         var ins = try s.db.prepare(
             "INSERT INTO plan_items (plan_id, work_item_id, role, position) VALUES (?, ?, ?, ?)",
@@ -553,9 +376,7 @@ pub fn commitPlan(s: *Store, a: std.mem.Allocator, cmd: CommitPlanCmd, decision:
         try shared.bindParams(ins, .{ plan_id, it.work_item_id, it.role, it.position });
         _ = try ins.step();
         try history.insertLink(s, a, "plan", plan_id, "work_item", it.work_item_id, "produced", cmd.binding.scopes[0], now);
-        try items.append(a, .{ .work_item_id = it.work_item_id, .role = it.role, .position = it.position });
     }
-    plan.items = items.items;
     if (decision.len > 0) {
         try history.insertLink(s, a, "document", decision, "plan", plan_id, "produced", cmd.binding.scopes[0], now);
     }
@@ -586,7 +407,7 @@ test "plan replay reauthorizes historical items and profile scopes" {
         \\       ('T-2', 'personal', 'two', 'next', 1, '2023-11-14T00:00:00Z', '2023-11-14T00:00:00Z');
     );
     const binding = domain.Binding{ .profile = "personal", .actor = "tester", .scopes = &.{"personal"} };
-    const items = [_]PlanItemCmd{
+    const items = [_]domain.PlanItem{
         .{ .work_item_id = "T-1", .role = "batch", .position = 0 },
         .{ .work_item_id = "T-2", .role = "batch", .position = 1 },
     };
