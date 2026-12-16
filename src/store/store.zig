@@ -28,18 +28,41 @@ pub const migrations = [_]Migration{
     .{ .sql = @embedFile("migrations/0010_knowledge_links.sql"), .step = migrateKnowledge },
     .{ .sql = @embedFile("migrations/0011_review_metrics.sql") },
     .{ .sql = @embedFile("migrations/0012_capture_body_ref.sql") },
+    .{ .sql = @embedFile("migrations/0013_work_item_external_ref.sql") },
 };
 
 pub const Store = struct {
     db: sqlite.Db,
+    commit_guard_ctx: ?*anyopaque = null,
+    commit_guard: ?*const fn (*anyopaque) bool = null,
+    commit_guard_release: ?*const fn (*anyopaque) void = null,
 
     /// Opens the database and applies every migration not yet in user_version.
     pub fn open(path: [:0]const u8) errors.Ztd!Store {
-        var db = try sqlite.Db.open(path);
-        errdefer db.close();
-        var s = Store{ .db = db };
+        return openProfile(path, null, true);
+    }
+
+    pub fn openProfile(path: [:0]const u8, profile: ?[]const u8, create: bool) errors.Ztd!Store {
+        var s = Store{ .db = try sqlite.Db.connect(path, create) };
+        errdefer s.close();
+        if (profile) |id| try s.requireProfile(id, create);
+        try s.db.configure();
         try s.bootstrap();
         return s;
+    }
+
+    pub fn requireProfile(self: *Store, id: []const u8, allow_empty: bool) errors.Ztd!void {
+        if (allow_empty and try self.userVersion() == 0) {
+            var tables = try self.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1");
+            defer tables.finalize();
+            if (!try tables.step()) return;
+        }
+        var q = try self.db.prepare("SELECT id, status FROM profiles LIMIT 2");
+        defer q.finalize();
+        if (try q.step()) {
+            if (std.mem.eql(u8, q.text(0), id) and std.mem.eql(u8, q.text(1), "active") and !try q.step()) return;
+        } else if (allow_empty) return;
+        return errors.fail(.scope_denied, "database does not match the active profile", .{});
     }
 
     pub fn close(self: *Store) void {
@@ -116,6 +139,15 @@ pub const Store = struct {
     }
 
     pub fn commit(self: *Store) errors.Ztd!void {
+        var guarded = false;
+        if (self.commit_guard) |guard| {
+            if (!guard(self.commit_guard_ctx.?)) {
+                self.db.rollback();
+                return errors.fail(.io_error, "request cancelled or workspace profile changed", .{});
+            }
+            guarded = true;
+        }
+        defer if (guarded) self.commit_guard_release.?(self.commit_guard_ctx.?);
         self.db.commit() catch |e| {
             self.db.rollback();
             return e;
@@ -126,6 +158,29 @@ pub const Store = struct {
         self.db.rollback();
     }
 };
+
+test "commit guard rolls back when cancellation wins before commit" {
+    var s = try Store.open(":memory:");
+    defer s.close();
+    try s.db.exec("CREATE TABLE guarded (value INTEGER)");
+    const Guard = struct {
+        fn reject(_: *anyopaque) bool {
+            return false;
+        }
+        fn release(_: *anyopaque) void {}
+    };
+    var marker: u8 = 0;
+    s.commit_guard_ctx = &marker;
+    s.commit_guard = Guard.reject;
+    s.commit_guard_release = Guard.release;
+    try s.begin();
+    try s.db.exec("INSERT INTO guarded VALUES (1)");
+    try std.testing.expectError(error.Ztd, s.commit());
+    var count = try s.db.prepare("SELECT count(*) FROM guarded");
+    defer count.finalize();
+    try std.testing.expect(try count.step());
+    try std.testing.expectEqual(@as(i64, 0), count.int(0));
+}
 
 pub fn sha256hex(s: []const u8) [64]u8 {
     var digest: [32]u8 = undefined;
@@ -552,8 +607,8 @@ test "an existing v7 database upgrades in place with its rows" {
 
     var s = try Store.open(path);
     defer s.close();
-    try std.testing.expectEqual(@as(i64, 12), try s.userVersion());
-    try assertForeignKeys(&s, 12);
+    try std.testing.expectEqual(@as(i64, migrations.len), try s.userVersion());
+    try assertForeignKeys(&s, migrations.len);
 
     var q = try s.db.prepare("SELECT count(*) FROM captures WHERE id = 'C-20260101-001'");
     try std.testing.expect(try q.step());

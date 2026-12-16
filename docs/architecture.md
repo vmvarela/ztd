@@ -1,8 +1,7 @@
 # Architecture
 
-ZTD is one local binary around one SQLite database. An agent can drive it
-through the CLI today; MCP will be a second interface over the same application
-layer, not a second implementation.
+ZTD is one local binary around one SQLite database per profile. The CLI and
+stdio MCP server use the same application layer.
 
 ## Dependency direction
 
@@ -21,7 +20,7 @@ src/main.zig ──> src/cli.zig ──> src/store/core.zig ──> src/domain.z
 - `src/store/core.zig` is the use-case and persistence layer: it validates
   preconditions, runs one transaction per intent, writes history and
   idempotency records, and renders the same JSON the Go implementation did.
-- `src/store/store.zig` owns the connection, the migration runner (0001–0012,
+- `src/store/store.zig` owns the connection, the migration runner (0001–0013,
   each SQL plus an optional bounded assertion step) and the identifier
   sequences.
 - `src/sqlite.zig` is the only place that touches the C API; the SQLite
@@ -80,18 +79,17 @@ A `Scope` is a data partition: `personal`, `opensource`, `work`, or
 one command. It is established by the CLI or host, not by the model and not by
 a tool argument.
 
-There is one planning view over every declared scope. Internally it is stored
-as a single profile row (`personal`) because goals, plans and reviews need a
-stable owner, but the user never chooses or configures it. `init` creates it
-and extends it when new scopes are declared. Every entity still belongs to
-exactly one scope, so scope labels and filters remain meaningful.
+Goals, plans and reviews share a profile. Standalone commands use `personal`.
+In workspace mode `src/config.zig` resolves a trusted profile name to a separate
+directory. The store checks the database identity before migration; restore
+checks the export identity before inserting rows.
 
 The binding of a command is a view over that one store, not a second copy of
 it: it narrows what a command can see and never splits or duplicates tasks.
 By default the binding is the profile's scopes without `client:*` and `work`
-scopes, so a personal view never returns client work. A client scope requires
+scopes. `src/binding.zig` never falls back to all scopes. A client scope requires
 an explicit selection — `--scope client:<name>`, the host-level `ZTD_SCOPES`
-variable, or a `.ztd.json` hint that resolves to it — in that precedence
+variable, or a standalone `.ztd.json` hint that resolves to it — in that precedence
 order, and the profile row plus the per-scope ownership of every record stay
 unchanged.
 
@@ -104,8 +102,8 @@ recorded `DailyLimitOverride`. The planning view has at most one primary goal.
 The CLI is the current interface and the fallback for every operation. JSON
 output is stable enough for scripts and tests.
 
-The MCP server exposes a small typed set of seventeen tools over stdio:
-`capture`, `inbox_next`, `process_capture`, `prepare`, `commit_plan`,
+The MCP server exposes nineteen tools by default over stdio:
+`status`, `trace`, `capture`, `inbox_next`, `process_capture`, `prepare`, `commit_plan`,
 `focus_start`, `checkpoint`, `focus_finish`, `record_review`,
 `find`, `read`, `sources`, `record_source_review`, `doc_search`, `doc_get`,
 `doc_related` and `doc_put`. It does not expose raw SQL, arbitrary updates,

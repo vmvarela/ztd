@@ -1,9 +1,4 @@
 //! MCP JSON-RPC 2.0 server over stdio.
-//!
-//! The tool and prompt catalogs are the Go SDK's own serialized `tools/list`
-//! and `prompts/list` payloads, embedded verbatim so the host sees exactly the
-//! same schemas and descriptions. Tool results are re-serialized with sorted
-//! object keys, which is what the Go SDK's map-based structuredContent emits.
 
 const std = @import("std");
 const Io = std.Io;
@@ -14,162 +9,493 @@ const store_mod = @import("store/store.zig");
 const errors = @import("errors.zig");
 const timeutil = @import("timeutil.zig");
 const version = @import("version.zig").version;
+const config = @import("config.zig");
+const transport = @import("mcp_transport.zig");
 
 const Store = store_mod.Store;
 
-const tools_default = @embedFile("mcp_assets/tools.json");
-const tools_delete = @embedFile("mcp_assets/tools_delete.json");
+const tools_default = std.mem.trimEnd(u8, @embedFile("mcp_assets/tools.json"), " \n\r\t");
+const tools_delete = tools_default[0 .. tools_default.len - 2] ++
+    "," ++ @embedFile("mcp_assets/delete_source.json") ++ "]}";
 const prompts_json = @embedFile("mcp_assets/prompts.json");
 const prompt_texts = @embedFile("mcp_assets/prompt_texts.json");
 
 const trace_cap = 1024;
 const max_doc_put_bytes = 512 << 10;
 
-pub fn serve(arena: std.mem.Allocator, io: Io, w: *Io.Writer, st: *Store, b: domain.Binding, allow_delete: bool) !void {
-    // A doc_put body of 512 KiB escapes to well over 1 MiB on the wire.
-    var in_buf: [4 << 20]u8 = undefined;
-    var in: Io.File.Reader = .init(.stdin(), io, &in_buf);
-    var tool_catalog: ?std.json.Value = null;
-    var prompt_catalog: ?std.json.Value = null;
+const queue_capacity = 16;
+const max_line_bytes = 4 << 20;
+const profile_error = "workspace profile changed; MCP session invalidated";
+
+const Task = struct {
+    arena: std.heap.ArenaAllocator,
+    message: ?std.json.Value = null,
+    kind: enum { request, parse_error, invalid_request } = .request,
+    id: ?std.json.Value = null,
+    method: []const u8 = "",
+    cancelled: bool = false,
+};
+
+const Server = struct {
+    io: Io,
+    out: *Io.Writer,
+    store: *Store,
+    binding: domain.Binding,
+    allow_delete: bool,
+    workspace_profile: ?[]const u8,
+    mutex: Io.Mutex = .init,
+    wake: Io.Condition = .init,
+    queue: [queue_capacity]?Task = @splat(null),
+    head: usize = 0,
+    count: usize = 0,
+    stopping: bool = false,
+    active: bool = false,
+    active_key: ?std.json.Value = null,
+    active_cancelled: bool = false,
+    input_closed: bool = false,
+    invalidated: bool = false,
+};
+
+pub fn serve(
+    arena: std.mem.Allocator,
+    io: Io,
+    w: *Io.Writer,
+    st: *Store,
+    b: domain.Binding,
+    allow_delete: bool,
+    workspace_profile: ?[]const u8,
+) !void {
+    var server = Server{
+        .io = io,
+        .out = w,
+        .store = st,
+        .binding = b,
+        .allow_delete = allow_delete,
+        .workspace_profile = workspace_profile,
+    };
+    const worker = try std.Thread.spawn(.{}, workerMain, .{ &server, arena });
+
+    // Keep the large input buffer on the reader thread, never on the worker.
+    var in_buf: [max_line_bytes]u8 = undefined;
+    var input: Io.File.Reader = .init(.stdin(), io, &in_buf);
+    var result: anyerror!void = {};
     while (true) {
-        // takeDelimiterExclusive is broken in 0.17.0; trim inclusive instead.
-        const raw = in.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
+        const raw = input.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
             error.EndOfStream => break,
             error.StreamTooLong => {
-                try sendError(w, null, -32600, "Request too large");
-                return error.StreamTooLong;
+                sendUntrackedError(&server, null, -32600, "Request too large") catch |write_err| {
+                    result = write_err;
+                    break;
+                };
+                result = error.StreamTooLong;
+                break;
             },
-            else => return err,
+            else => {
+                result = err;
+                break;
+            },
         };
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0) continue;
-        var req_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer req_state.deinit();
-        const req = req_state.allocator();
-        const parsed = std.json.parseFromSlice(std.json.Value, req, line, .{}) catch {
-            try sendError(w, null, -32700, "Parse error");
+
+        var task = makeTask(line);
+        if (task.kind == .request and std.mem.startsWith(u8, task.method, "notifications/")) {
+            if (std.mem.eql(u8, task.method, "notifications/cancelled"))
+                handleCancellation(&server, task.message.?);
+            task.arena.deinit();
             continue;
+        }
+        if (task.kind == .request and task.id == null) {
+            task.arena.deinit();
+            continue;
+        }
+        if (!enqueue(&server, &task)) {
+            const err = sendUntrackedError(&server, task.id, -32000, "MCP request queue is full");
+            task.arena.deinit();
+            err catch |e| {
+                result = e;
+                break;
+            };
+        }
+    }
+
+    closeInput(&server);
+    worker.join();
+    return result;
+}
+
+fn makeTask(line: []const u8) Task {
+    var task = Task{ .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator) };
+    const a = task.arena.allocator();
+    const parsed = std.json.parseFromSlice(std.json.Value, a, line, .{ .allocate = .alloc_always }) catch {
+        task.kind = .parse_error;
+        return task;
+    };
+    if (parsed.value != .object) {
+        task.kind = .invalid_request;
+        return task;
+    }
+    task.message = parsed.value;
+    task.id = parsed.value.object.get("id");
+    if (parsed.value.object.get("method")) |method| {
+        if (method == .string) task.method = method.string else task.kind = .invalid_request;
+    } else {
+        task.kind = .invalid_request;
+    }
+    return task;
+}
+
+fn enqueue(server: *Server, task: *Task) bool {
+    lock(server);
+    defer unlock(server);
+    if (server.count == queue_capacity or server.stopping) return false;
+    const slot = (server.head + server.count) % queue_capacity;
+    server.queue[slot] = task.*;
+    server.count += 1;
+    server.wake.signal(server.io);
+    return true;
+}
+
+fn handleCancellation(server: *Server, message: std.json.Value) void {
+    const params = message.object.get("params") orelse return;
+    if (params != .object) return;
+    const value = params.object.get("requestId") orelse return;
+    lock(server);
+    defer unlock(server);
+    for (0..server.count) |i| {
+        const slot = (server.head + i) % queue_capacity;
+        if (server.queue[slot]) |*task| {
+            if (task.id) |queued_key| if (transport.sameId(queued_key, value)) {
+                task.cancelled = true;
+                return;
+            };
+        }
+    }
+    if (server.active and server.active_key != null and transport.sameId(server.active_key.?, value)) {
+        server.active_cancelled = true;
+        _ = @import("sqlite.zig").c.sqlite3_interrupt(server.store.db.handle);
+    }
+}
+
+fn closeInput(server: *Server) void {
+    lock(server);
+    server.input_closed = true;
+    server.wake.signal(server.io);
+    unlock(server);
+}
+
+fn workerMain(server: *Server, arena: std.mem.Allocator) void {
+    var tool_catalog: ?std.json.Value = null;
+    var prompt_catalog: ?std.json.Value = null;
+    while (true) {
+        lock(server);
+        while (server.count == 0 and !server.stopping and !server.input_closed)
+            server.wake.waitUncancelable(server.io, &server.mutex);
+        if (server.count == 0 and (server.stopping or server.input_closed)) {
+            unlock(server);
+            return;
+        }
+        var task = server.queue[server.head].?;
+        server.queue[server.head] = null;
+        server.head = (server.head + 1) % queue_capacity;
+        server.count -= 1;
+        server.active = true;
+        server.active_key = task.id;
+        server.active_cancelled = task.cancelled;
+        unlock(server);
+
+        if (!task.cancelled) processTask(server, arena, &task, &tool_catalog, &prompt_catalog) catch {
+            abortSession(server);
         };
-        const msg = switch (parsed.value) {
-            .object => |o| o,
-            else => {
-                try sendError(w, null, -32600, "Invalid Request");
-                continue;
-            },
-        };
-        const method = blk: {
-            const m = msg.get("method") orelse break :blk "";
-            break :blk switch (m) {
+        lock(server);
+        server.active = false;
+        server.active_key = null;
+        server.active_cancelled = false;
+        unlock(server);
+        task.arena.deinit();
+    }
+}
+
+fn abortSession(server: *Server) void {
+    lock(server);
+    server.stopping = true;
+    for (0..server.count) |i| {
+        const slot = (server.head + i) % queue_capacity;
+        if (server.queue[slot]) |*task| task.cancelled = true;
+    }
+    if (server.active) {
+        server.active_cancelled = true;
+        _ = @import("sqlite.zig").c.sqlite3_interrupt(server.store.db.handle);
+    }
+    server.wake.signal(server.io);
+    unlock(server);
+}
+
+fn processTask(
+    server: *Server,
+    arena: std.mem.Allocator,
+    task: *Task,
+    tool_catalog: *?std.json.Value,
+    prompt_catalog: *?std.json.Value,
+) !void {
+    const a = task.arena.allocator();
+    if (!profileCheck(server)) {
+        return sendTaskError(server, task, -32000, profile_error);
+    }
+    if (task.kind == .parse_error) return sendTaskError(server, task, -32700, "Parse error");
+    if (task.kind == .invalid_request) return sendTaskError(server, task, -32600, "Invalid Request");
+
+    const msg = task.message.?.object;
+    const params: ?std.json.Value = msg.get("params");
+    var out = Io.Writer.Allocating.init(a);
+    if (std.mem.eql(u8, task.method, "initialize")) {
+        const requested = if (params) |p| blk: {
+            if (p != .object) break :blk null;
+            const v = p.object.get("protocolVersion") orelse break :blk null;
+            break :blk if (v == .string) v.string else null;
+        } else null;
+        if (requested == null or !transport.supportsProtocolVersion(requested.?)) {
+            try writeRpcError(&out.writer, task.id, -32602, "Unsupported protocol version; supported versions: 2025-06-18");
+        } else {
+            try header(&out.writer, task.id);
+            try out.writer.writeAll(",\"result\":{\"capabilities\":{\"logging\":{},\"prompts\":{\"listChanged\":true},\"tools\":{\"listChanged\":true}},\"protocolVersion\":");
+            try jsonw.writeString(&out.writer, requested.?);
+            try out.writer.writeAll(",\"serverInfo\":{\"name\":\"ztd\",\"version\":");
+            try jsonw.writeString(&out.writer, version);
+            try out.writer.writeAll("}}}\n");
+        }
+    } else if (std.mem.eql(u8, task.method, "ping")) {
+        try header(&out.writer, task.id);
+        try out.writer.writeAll(",\"result\":{}}\n");
+    } else if (std.mem.eql(u8, task.method, "tools/list")) {
+        try header(&out.writer, task.id);
+        try out.writer.writeAll(",\"result\":");
+        try out.writer.writeAll(if (server.allow_delete) tools_delete else tools_default);
+        try out.writer.writeAll("}\n");
+    } else if (std.mem.eql(u8, task.method, "prompts/list")) {
+        try header(&out.writer, task.id);
+        try out.writer.writeAll(",\"result\":");
+        try out.writer.writeAll(prompts_json);
+        try out.writer.writeAll("}\n");
+    } else if (std.mem.eql(u8, task.method, "prompts/get")) {
+        const name = blk: {
+            const p = params orelse break :blk "";
+            if (p != .object) break :blk "";
+            const nv = p.object.get("name") orelse break :blk "";
+            break :blk switch (nv) {
                 .string => |s| s,
                 else => "",
             };
         };
-        const id = msg.get("id");
-        const params: ?std.json.Value = msg.get("params");
-        if (std.mem.startsWith(u8, method, "notifications/")) continue;
-        if (id == null) continue;
-
-        if (std.mem.eql(u8, method, "initialize")) {
-            var requested: []const u8 = "2025-06-18";
-            if (params) |p| if (p == .object) {
-                if (p.object.get("protocolVersion")) |v| if (v == .string) {
-                    requested = v.string;
-                };
-            };
-            try header(w, id);
-            try w.writeAll(",\"result\":{\"capabilities\":{\"logging\":{},\"prompts\":{\"listChanged\":true},\"tools\":{\"listChanged\":true}},\"protocolVersion\":");
-            try jsonw.writeString(w, requested);
-            try w.writeAll(",\"serverInfo\":{\"name\":\"ztd\",\"version\":");
-            try jsonw.writeString(w, version);
-            try w.writeAll("}}}\n");
-            try w.flush();
-        } else if (std.mem.eql(u8, method, "ping")) {
-            try header(w, id);
-            try w.writeAll(",\"result\":{}}\n");
-            try w.flush();
-        } else if (std.mem.eql(u8, method, "tools/list")) {
-            try header(w, id);
-            try w.writeAll(",\"result\":");
-            try w.writeAll(if (allow_delete) tools_delete else tools_default);
-            try w.writeAll("}\n");
-            try w.flush();
-        } else if (std.mem.eql(u8, method, "prompts/list")) {
-            try header(w, id);
-            try w.writeAll(",\"result\":");
-            try w.writeAll(prompts_json);
-            try w.writeAll("}\n");
-            try w.flush();
-        } else if (std.mem.eql(u8, method, "prompts/get")) {
-            const name = blk: {
-                const p = params orelse break :blk "";
-                if (p != .object) break :blk "";
-                const nv = p.object.get("name") orelse break :blk "";
-                break :blk switch (nv) {
-                    .string => |s| s,
-                    else => "",
-                };
-            };
-            if (prompt_catalog == null) {
-                const texts = std.json.parseFromSlice(std.json.Value, arena, prompt_texts, .{}) catch
-                    return sendError(w, id, -32603, "prompt catalog is not available");
-                prompt_catalog = texts.value;
-            }
-            const found = switch (prompt_catalog.?) {
-                .object => |o| o.get(name),
-                else => null,
-            };
-            if (found) |v| {
-                try header(w, id);
-                try w.writeAll(",\"result\":");
-                try writeSorted(w, v);
-                try w.writeAll("}\n");
-                try w.flush();
-            } else {
-                const msg2 = try std.fmt.allocPrint(req, "unknown prompt \"{s}\"", .{name});
-                try sendError(w, id, -32602, msg2);
-            }
-        } else if (std.mem.eql(u8, method, "tools/call")) {
-            const p = params orelse {
-                try sendError(w, id, -32602, "missing params");
-                continue;
-            };
-            if (p != .object) {
-                try sendError(w, id, -32602, "invalid params");
-                continue;
-            }
-            const name = blk: {
-                const nv = p.object.get("name") orelse break :blk "";
-                break :blk switch (nv) {
-                    .string => |s| s,
-                    else => "",
-                };
-            };
-            const args = p.object.get("arguments");
-            if (tool_catalog == null) {
-                const catalog = try std.json.parseFromSlice(std.json.Value, arena, if (allow_delete) tools_delete else tools_default, .{});
-                tool_catalog = catalog.value;
-            }
-            const payload = callTool(req, io, st, b, allow_delete, tool_catalog.?, name, args) catch |err| {
-                if (err == error.Ztd) {
-                    // The Go server answered every out-of-scope refusal with the
-                    // same not_found, so a model cannot probe other scopes.
-                    const msg2 = if (errors.getFamily() == .scope_denied)
-                        "not_found: not found"
-                    else
-                        try std.fmt.allocPrint(req, "{s}: {s}", .{ errors.getFamily().text(), errors.detail() });
-                    try errorReply(w, id, msg2);
-                } else {
-                    const msg2 = try std.fmt.allocPrint(req, "io_error: {s}", .{@errorName(err)});
-                    try errorReply(w, id, msg2);
-                }
-                continue;
-            };
-            const sorted = try sortBytes(req, payload);
-            try resultReply(w, id, sorted);
-        } else {
-            try sendError(w, id, -32601, "Method not found");
+        if (prompt_catalog.* == null) {
+            const texts = std.json.parseFromSlice(std.json.Value, arena, prompt_texts, .{}) catch
+                return sendTaskError(server, task, -32603, "prompt catalog is not available");
+            prompt_catalog.* = texts.value;
         }
+        const found = switch (prompt_catalog.*.?) {
+            .object => |o| o.get(name),
+            else => null,
+        };
+        if (found) |v| {
+            try header(&out.writer, task.id);
+            try out.writer.writeAll(",\"result\":");
+            try writeSorted(&out.writer, v);
+            try out.writer.writeAll("}\n");
+        } else {
+            const msg2 = try std.fmt.allocPrint(a, "unknown prompt \"{s}\"", .{name});
+            try writeRpcError(&out.writer, task.id, -32602, msg2);
+        }
+    } else if (std.mem.eql(u8, task.method, "tools/call")) {
+        const p = params orelse return sendTaskError(server, task, -32602, "missing params");
+        if (p != .object) return sendTaskError(server, task, -32602, "invalid params");
+        const name = blk: {
+            const nv = p.object.get("name") orelse break :blk "";
+            break :blk switch (nv) {
+                .string => |s| s,
+                else => "",
+            };
+        };
+        const args = switch (p.object.get("arguments") orelse std.json.Value.null) {
+            .null => null,
+            else => |value| value,
+        };
+        if (tool_catalog.* == null) {
+            const catalog = try std.json.parseFromSlice(std.json.Value, arena, if (server.allow_delete) tools_delete else tools_default, .{});
+            tool_catalog.* = catalog.value;
+        }
+        server.store.commit_guard_ctx = server;
+        server.store.commit_guard = commitGuardBegin;
+        server.store.commit_guard_release = commitGuardEnd;
+        defer {
+            server.store.commit_guard_ctx = null;
+            server.store.commit_guard = null;
+            server.store.commit_guard_release = null;
+        }
+        const payload = callTool(a, server.io, server.store, server.binding, server.allow_delete, tool_catalog.*.?, name, args) catch |err| {
+            if (isActiveCancelled(server)) return;
+            if (!profileCheck(server)) return sendTaskError(server, task, -32000, profile_error);
+            const text = if (err == error.Ztd)
+                (if (errors.getFamily() == .scope_denied)
+                    "not_found: not found"
+                else
+                    try std.fmt.allocPrint(a, "{s}: {s}", .{ errors.getFamily().text(), errors.detail() }))
+            else
+                try std.fmt.allocPrint(a, "io_error: {s}", .{@errorName(err)});
+            try header(&out.writer, task.id);
+            try out.writer.writeAll(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
+            try jsonw.writeString(&out.writer, text);
+            try out.writer.writeAll("}],\"isError\":true}}\n");
+            return emitTask(server, task, out.written());
+        };
+        if (isActiveCancelled(server)) return;
+        const sorted = try sortBytes(a, payload);
+        if (!profileCheck(server)) return sendTaskError(server, task, -32000, profile_error);
+        try header(&out.writer, task.id);
+        try out.writer.writeAll(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
+        try jsonw.writeString(&out.writer, sorted);
+        try out.writer.writeAll("}],\"structuredContent\":");
+        try out.writer.writeAll(sorted);
+        try out.writer.writeAll("}}\n");
+    } else {
+        try writeRpcError(&out.writer, task.id, -32601, "Method not found");
     }
+    if (!profileCheck(server)) return sendTaskError(server, task, -32000, profile_error);
+    try emitTask(server, task, out.written());
+}
+
+fn commitGuardBegin(raw: *anyopaque) bool {
+    const server: *Server = @ptrCast(@alignCast(raw));
+    if (!profileCheck(server)) return false;
+    lock(server);
+    if (server.active_cancelled or server.stopping or server.invalidated) {
+        unlock(server);
+        return false;
+    }
+    return true;
+}
+
+fn commitGuardEnd(raw: *anyopaque) void {
+    const server: *Server = @ptrCast(@alignCast(raw));
+    unlock(server);
+}
+
+fn profileCheck(server: *Server) bool {
+    if (server.workspace_profile == null) return !isInvalidated(server);
+    if (isInvalidated(server)) return false;
+    config.check(server.io, server.workspace_profile.?) catch {
+        lock(server);
+        server.invalidated = true;
+        unlock(server);
+        return false;
+    };
+    return !isInvalidated(server);
+}
+
+fn isInvalidated(server: *Server) bool {
+    lock(server);
+    defer unlock(server);
+    return server.invalidated;
+}
+
+fn isActiveCancelled(server: *Server) bool {
+    lock(server);
+    defer unlock(server);
+    return server.active_cancelled or server.stopping;
+}
+
+fn sendTaskError(server: *Server, task: *Task, code: i64, message: []const u8) !void {
+    var out = Io.Writer.Allocating.init(task.arena.allocator());
+    try writeRpcError(&out.writer, task.id, code, message);
+    try emitTask(server, task, out.written());
+}
+
+fn writeRpcError(w: *Io.Writer, id: ?std.json.Value, code: i64, message: []const u8) !void {
+    try header(w, id);
+    try w.writeAll(",\"error\":{\"code\":");
+    try w.print("{d}", .{code});
+    try w.writeAll(",\"message\":");
+    try jsonw.writeString(w, message);
+    try w.writeAll("}}\n");
+}
+
+fn emitTask(server: *Server, _: *Task, bytes: []const u8) !void {
+    lock(server);
+    defer unlock(server);
+    if (server.active_cancelled or server.stopping) return;
+    server.out.writeAll(bytes) catch |err| {
+        server.stopping = true;
+        return err;
+    };
+    server.out.flush() catch |err| {
+        server.stopping = true;
+        return err;
+    };
+    server.active = false;
+    server.active_key = null;
+    server.active_cancelled = false;
+}
+
+fn sendUntrackedError(server: *Server, id: ?std.json.Value, code: i64, message: []const u8) !void {
+    var out = Io.Writer.Allocating.init(std.heap.page_allocator);
+    defer out.deinit();
+    try writeRpcError(&out.writer, id, code, message);
+    lock(server);
+    defer unlock(server);
+    try server.out.writeAll(out.written());
+    try server.out.flush();
+}
+
+fn lock(server: *Server) void {
+    server.mutex.lockUncancelable(server.io);
+}
+
+fn unlock(server: *Server) void {
+    server.mutex.unlock(server.io);
+}
+
+test "MCP cancellation matches JSON IDs and suppresses the active response" {
+    var store = try Store.open(":memory:");
+    defer store.close();
+    var output: [128]u8 = undefined;
+    var writer = Io.Writer.fixed(&output);
+    var server = Server{
+        .io = std.testing.io,
+        .out = &writer,
+        .store = &store,
+        .binding = undefined,
+        .allow_delete = false,
+        .workspace_profile = null,
+    };
+
+    var request_line = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}".*;
+    var queued = makeTask(&request_line);
+    @memset(&request_line, 'x');
+    try std.testing.expectEqualStrings("ping", queued.method);
+    server.queue[0] = queued;
+    server.count = 1;
+
+    var string_cancel = makeTask("{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"7\"}}");
+    handleCancellation(&server, string_cancel.message.?);
+    try std.testing.expect(!server.queue[0].?.cancelled);
+    string_cancel.arena.deinit();
+
+    var numeric_cancel = makeTask("{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}");
+    handleCancellation(&server, numeric_cancel.message.?);
+    try std.testing.expect(server.queue[0].?.cancelled);
+    numeric_cancel.arena.deinit();
+
+    server.count = 0;
+    server.active = true;
+    server.active_key = .{ .integer = 9 };
+    server.active_cancelled = false;
+    var active_cancel = makeTask("{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":9}}");
+    handleCancellation(&server, active_cancel.message.?);
+    try std.testing.expect(server.active_cancelled);
+    try emitTask(&server, &queued, "must not be written");
+    try std.testing.expectEqual(@as(usize, 0), writer.buffered().len);
+
+    active_cancel.arena.deinit();
+    server.queue[0].?.arena.deinit();
 }
 
 /// Re-serializes a result payload with sorted object keys, as the Go SDK's
@@ -323,6 +649,11 @@ fn callTool(
 ) ![]const u8 {
     const now = timeutil.now(io);
     try validateToolArgs(catalog, name, args);
+    if (std.mem.eql(u8, name, "status")) return std.json.Stringify.valueAlloc(arena, .{
+        .profile = b.profile,
+        .actor = b.actor,
+        .effective_scopes = b.scopes,
+    }, .{});
     if (std.mem.eql(u8, name, "capture")) return try toolCapture(arena, st, b, args, now);
     if (std.mem.eql(u8, name, "inbox_next")) return try toolInboxNext(arena, st, b, now);
     if (std.mem.eql(u8, name, "process_capture")) return try toolProcess(arena, st, b, args, now);
@@ -361,7 +692,7 @@ fn validateToolArgs(root: std.json.Value, name: []const u8, args: ?std.json.Valu
         const props = jsonw.field(schema, "properties");
 
         if (args) |given| {
-            if (given != .object) return;
+            if (given != .object) return errors.invalid("tool arguments must be an object", .{});
             if (props) |p| {
                 if (p == .object) {
                     const closed = jsonw.boolField(schema, "additionalProperties") orelse true;
@@ -454,6 +785,13 @@ fn toolProcess(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?std.j
         outcome.titles = list;
     }
     outcome.project_id = try optArg(a, args, "project_id");
+    if (args) |value| {
+        if (jsonw.field(value, "external_ref")) |raw_ref| {
+            const ref = std.json.parseFromValue(domain.ExternalRef, a, raw_ref, .{}) catch
+                return errors.invalid("external_ref must be an object with valid provider, id and HTTPS url", .{});
+            outcome.external_ref = ref.value;
+        }
+    }
     outcome.area_id = try optArg(a, args, "area_id");
     outcome.context_id = try optArg(a, args, "context_id");
     outcome.waiting_on = (try optArg(a, args, "waiting_on")) orelse "";
@@ -956,7 +1294,6 @@ fn toolDeleteSource(a: std.mem.Allocator, st: *Store, b: domain.Binding, args: ?
 }
 
 test "the delete bundle is the default bundle plus delete_source" {
-    // Two hand-maintained files drift; this is the check that catches it.
     const a = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();

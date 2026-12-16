@@ -210,6 +210,22 @@ pub const profile_specs = [_]FieldSpec{
     .{ .json = "scopes", .field = "scopes", .kind = .array_str },
 };
 
+pub const ExternalRef = struct {
+    provider: []const u8,
+    id: []const u8,
+    url: []const u8,
+
+    pub fn write(self: ExternalRef, o: *json.Obj) !void {
+        try writeEntity(self, o, &external_ref_specs);
+    }
+};
+
+pub const external_ref_specs = [_]FieldSpec{
+    .{ .json = "id", .field = "id", .kind = .text },
+    .{ .json = "provider", .field = "provider", .kind = .text },
+    .{ .json = "url", .field = "url", .kind = .text },
+};
+
 pub const Outcome = struct {
     kind: []const u8 = "",
     titles: []const []const u8 = &.{},
@@ -220,6 +236,7 @@ pub const Outcome = struct {
     review_after: ?[]const u8 = null,
     reason: []const u8 = "",
     result_evidence: []const u8 = "",
+    external_ref: ?ExternalRef = null,
 
     pub fn write(self: Outcome, o: *json.Obj) !void {
         try writeEntity(self, o, &outcome_specs);
@@ -236,6 +253,7 @@ pub const outcome_specs = [_]FieldSpec{
     .{ .json = "review_after", .field = "review_after", .kind = .opt_text },
     .{ .json = "reason", .field = "reason", .kind = .empty_text },
     .{ .json = "result_evidence", .field = "result_evidence", .kind = .empty_text },
+    .{ .json = "external_ref", .field = "external_ref", .kind = .opt_obj, .sub = &external_ref_specs },
 };
 
 pub const Capture = struct {
@@ -291,6 +309,7 @@ pub const WorkItem = struct {
     closed_at: ?[]const u8 = null,
     resolution: []const u8 = "",
     custom_fields_json: ?[]const u8 = null,
+    external_ref_json: ?[]const u8 = null,
     revision: i64,
     created_at: []const u8,
     updated_at: []const u8,
@@ -315,6 +334,7 @@ pub const work_item_specs = [_]FieldSpec{
     .{ .json = "closed_at", .field = "closed_at", .kind = .opt_text, .column = 11 },
     .{ .json = "resolution", .field = "resolution", .kind = .empty_text, .column = 12 },
     .{ .json = "custom_fields", .field = "custom_fields_json", .kind = .opt_json_nonempty, .column = 16 },
+    .{ .json = "external_ref", .field = "external_ref_json", .kind = .opt_json_nonempty, .column = 17 },
     .{ .json = "revision", .field = "revision", .kind = .int, .column = 13 },
     .{ .json = "created_at", .field = "created_at", .kind = .{ .ts = "work_items.created_at" }, .column = 14 },
     .{ .json = "updated_at", .field = "updated_at", .kind = .{ .ts = "work_items.updated_at" }, .column = 15 },

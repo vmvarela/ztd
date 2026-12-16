@@ -7,6 +7,7 @@ const harness = @import("harness.zig");
 const mcp_tests = @import("mcp_tests.zig");
 const install_tests = @import("install_tests.zig");
 const cli_tests = @import("cli_tests.zig");
+const workspace_tests = @import("workspace.zig");
 
 const Test = struct {
     name: []const u8,
@@ -36,6 +37,9 @@ const tests = [_]Test{
     .{ .name = "TestExportNoReplace", .func = cli_tests.testExportNoReplace },
     .{ .name = "TestBindingHintScopes", .func = cli_tests.testBindingHintScopes },
     .{ .name = "TestScopedPlanAndTrace", .func = cli_tests.testScopedPlanAndTrace },
+    .{ .name = "TestWorkspaceProfiles", .func = workspace_tests.testWorkspaceProfiles },
+    .{ .name = "TestWorkspaceValidationAndOverride", .func = workspace_tests.testWorkspaceValidationAndOverride },
+    .{ .name = "TestWorkspaceMCPStaleBinding", .func = workspace_tests.testWorkspaceMCPStaleBinding },
 };
 
 pub fn main(init: std.process.Init) !void {

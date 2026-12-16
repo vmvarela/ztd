@@ -16,6 +16,8 @@ const doc = @import("docs.zig");
 const mcp = @import("mcp.zig");
 const version = @import("version.zig").version;
 const install_mod = @import("install.zig");
+const config = @import("config.zig");
+const binding = @import("binding.zig");
 
 const Store = store_mod.Store;
 
@@ -26,11 +28,17 @@ pub const Cli = struct {
     err: *Io.Writer,
     json: bool = false,
     db: []const u8 = "",
+    workspace: ?[]const u8 = null,
+    create: bool = false,
     actor: []const u8 = "",
     ztd_scopes: ?[]const u8 = null,
     exit_code: u8 = 0,
     home: ?[]const u8 = null,
     sources_path: ?[]const u8 = null,
+
+    fn profile(c: *const Cli) []const u8 {
+        return c.workspace orelse "personal";
+    }
 };
 
 fn envGet(init: std.process.Init, key: []const u8) ?[]const u8 {
@@ -180,15 +188,26 @@ pub fn run(init: std.process.Init, w: *Io.Writer, ew: *Io.Writer, args: []const 
         .sources_path = envGet(init, "ZTD_SOURCES"),
     };
 
+    var workspace = false;
+    var explicit_db = false;
     var rest = std.ArrayList([]const u8).empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        if (std.mem.eql(u8, arg, "--")) {
+            try rest.appendSlice(a, args[i..]);
+            break;
+        }
+        if (rest.items.len == 0 and std.mem.eql(u8, arg, "--workspace")) {
+            workspace = true;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--json")) {
             c.json = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--db") or std.mem.startsWith(u8, arg, "--db=")) {
+            explicit_db = true;
             if (std.mem.startsWith(u8, arg, "--db=")) {
                 c.db = arg["--db=".len..];
                 continue;
@@ -223,6 +242,16 @@ pub fn run(init: std.process.Init, w: *Io.Writer, ew: *Io.Writer, args: []const 
     }
     const command = rest.items[0];
     const cmd_args = rest.items[1..];
+    if (workspace) {
+        if (explicit_db or envGet(init, "ZTD_DB") != null or c.sources_path != null) {
+            try failEnvelope(&c, command, .invalid_input, "--workspace cannot be combined with --db, ZTD_DB or ZTD_SOURCES");
+            return 1;
+        }
+        c.workspace = config.load(a, c.io) catch {
+            try failEnvelope(&c, command, errors.getFamily(), errors.detail());
+            return 1;
+        };
+    }
 
     dispatch(&c, init, command, cmd_args) catch |e| switch (e) {
         error.Ztd => {
@@ -246,7 +275,13 @@ fn dispatch(c: *Cli, init: std.process.Init, command: []const u8, args: []const 
         try c.out.writeAll(usage);
         return;
     }
-    try resolveDb(c, init);
+    if (c.workspace) |id| {
+        const home = c.home orelse envGet(init, "USERPROFILE") orelse return errors.invalid("--workspace needs a home directory", .{});
+        c.create = std.mem.eql(u8, command, "init") or std.mem.eql(u8, command, "restore");
+        const dir = try config.directory(c.arena, c.io, home, id, c.create);
+        c.db = try std.fs.path.join(c.arena, &.{ dir, "ztd.db" });
+        c.sources_path = try std.fs.path.join(c.arena, &.{ dir, "sources.json" });
+    } else try resolveDb(c, init);
     if (std.mem.eql(u8, command, "init")) return cmdInit(c, args);
     if (std.mem.eql(u8, command, "status")) return cmdStatus(c, args);
     if (std.mem.eql(u8, command, "capture")) return cmdCapture(c, args);
@@ -281,9 +316,8 @@ fn dispatch(c: *Cli, init: std.process.Init, command: []const u8, args: []const 
     if (std.mem.eql(u8, command, "trace")) return cmdTrace(c, args);
     if (std.mem.eql(u8, command, "mcp")) return cmdMcp(c, args);
     if (std.mem.eql(u8, command, "install")) return cmdInstall(c, args);
-    if (std.mem.eql(u8, command, "export")) return cmdExport(c, args);
+    if (std.mem.eql(u8, command, "export") or std.mem.eql(u8, command, "snapshot")) return cmdBackup(c, command, args);
     if (std.mem.eql(u8, command, "restore")) return cmdRestore(c, args);
-    if (std.mem.eql(u8, command, "snapshot")) return cmdSnapshot(c, args);
     if (std.mem.eql(u8, command, "recover")) return cmdRecover(c, args);
     if (std.mem.eql(u8, command, "scope")) return cmdScope(c, args);
     if (std.mem.eql(u8, command, "context")) return cmdContext(c, args);
@@ -294,6 +328,11 @@ fn dispatch(c: *Cli, init: std.process.Init, command: []const u8, args: []const 
 
 fn openStore(c: *Cli) !Store {
     const path = c.arena.dupeSentinel(u8, c.db, 0) catch return errors.fail(.io_error, "out of memory", .{});
+    if (c.workspace) |id| {
+        if (!try config.exists(c.io, path) and !c.create)
+            return errors.fail(.not_found, "run `ztd --workspace init` first", .{});
+        return Store.openProfile(path, id, c.create);
+    }
     const dir_end = std.mem.lastIndexOfScalar(u8, path, '/');
     if (dir_end) |idx| {
         const dir = path[0..idx];
@@ -378,7 +417,7 @@ fn cmdInit(c: *Cli, args: []const []const u8) !void {
     var ids = std.ArrayList([]const u8).empty;
     for (scopes.items) |s| try ids.append(c.arena, s.id);
     var profiles = [_]core.ProfileCmd{.{
-        .id = "personal",
+        .id = c.profile(),
         .kind = "personal",
         .actor = c.actor,
         .scopes = ids.items,
@@ -416,9 +455,10 @@ fn cmdStatus(c: *Cli, args: []const []const u8) !void {
     const parsed = try parseFlags(c.arena, args, &.{});
     if (parsed.positional.len != 0) return errors.invalid("usage: status", .{});
 
+    const hint = if (c.workspace == null) binding.readHint(c.arena, c.io) else null;
     var scopes: []domain.Scope = &.{};
     var effective: []const []const u8 = &.{};
-    const db_exists = blk: {
+    const db_exists = if (c.workspace != null) true else blk: {
         _ = Io.Dir.cwd().statFile(c.io, c.db, .{}) catch break :blk false;
         break :blk true;
     };
@@ -426,23 +466,24 @@ fn cmdStatus(c: *Cli, args: []const []const u8) !void {
         var st = try openStore(c);
         defer st.close();
         scopes = try core.listScopes(&st, c.arena);
-        const owned = core.profileScopes(&st, c.arena, "personal") catch |e| blk: {
+        const owned = core.profileScopes(&st, c.arena, c.profile()) catch |e| blk: {
             if (e == error.Ztd and errors.getFamily() == .not_found) break :blk &.{};
             return e;
         };
-        effective = try resolveScopes(c, owned, scopes, &.{});
+        effective = try binding.resolve(c.arena, c.ztd_scopes, hint, owned, scopes, &.{});
     }
 
     var aw = Io.Writer.Allocating.init(c.arena);
     var o = try jsonw.Obj.init(&aw.writer);
     try o.str("database", c.db);
-    try o.str("profile", "personal");
+    try o.str("profile", c.profile());
     try o.str("actor", c.actor);
     try writeStringArray(&o, "scopes", try scopeIds(c.arena, scopes));
     try writeStringArray(&o, "effective_scopes", effective);
-    const hint = readBindingHint(c);
-    try o.raw("binding", hint.json);
-    if (hint.warning.len > 0) try o.str("warning", hint.warning);
+    if (hint) |h| {
+        try o.raw("binding", h.json);
+        if (h.warning.len > 0) try o.str("warning", h.warning);
+    }
     try o.end();
     try succeedData(c, "status", aw.written());
 }
@@ -459,132 +500,21 @@ fn writeStringArray(o: *jsonw.Obj, name: []const u8, items: []const []const u8) 
     try arr.end();
 }
 
-const Hint = struct { json: []const u8, warning: []const u8 = "" };
-
-fn readBindingHint(c: *Cli) Hint {
-    const raw = Io.Dir.cwd().readFileAlloc(c.io, ".ztd.json", c.arena, .limited(1024 * 1024)) catch |e| switch (e) {
-        error.FileNotFound => return .{ .json = "null", .warning = ".ztd.json not found in the current directory" },
-        else => return .{ .json = "null", .warning = ".ztd.json cannot be read" },
-    };
-    const parsed = std.json.parseFromSlice(std.json.Value, c.arena, raw, .{}) catch {
-        return .{ .json = "null", .warning = ".ztd.json is not a valid JSON object" };
-    };
-    if (parsed.value != .object) return .{ .json = "null", .warning = ".ztd.json is not a JSON object" };
-    var aw = Io.Writer.Allocating.init(c.arena);
-    // Sorted keys and HTML escaping, exactly like every other JSON we emit.
-    jsonw.writeValue(c.arena, &aw.writer, parsed.value) catch return .{ .json = "null" };
-    return .{ .json = aw.written() };
-}
-
-// -------------------------------------------------------- binding resolution
-
-fn resolveScopes(
-    c: *Cli,
-    owned: []const []const u8,
-    declared: []const domain.Scope,
-    explicit: []const []const u8,
-) ![]const []const u8 {
-    if (explicit.len > 0) return narrowToProfile(owned, explicit);
-    if (c.ztd_scopes) |v| {
-        var list = std.ArrayList([]const u8).empty;
-        var it = std.mem.splitScalar(u8, v, ',');
-        while (it.next()) |part| {
-            const t = core.trimmed(part);
-            if (t.len == 0) return errors.invalid("ZTD_SCOPES must be a comma-separated list of scope ids, got \"{s}\"", .{v});
-            try list.append(c.arena, t);
-        }
-        return narrowToProfile(owned, list.items);
-    }
-    const hint = readBindingHint(c);
-    if (hint.warning.len == 0) {
-        const parsed = std.json.parseFromSlice(std.json.Value, c.arena, hint.json, .{}) catch null;
-        if (parsed) |p| {
-            if (hintScope(p.value, declared)) |id| {
-                if (covers(owned, id)) {
-                    // A stack literal would dangle after this frame returns.
-                    const one = try c.arena.alloc([]const u8, 1);
-                    one[0] = try c.arena.dupe(u8, id);
-                    return one;
-                }
-            }
-        }
-    }
-    return defaultView(c.arena, owned, declared);
-}
-
-fn hintScope(v: std.json.Value, declared: []const domain.Scope) ?[]const u8 {
-    if (v != .object) return null;
-    const obj = v.object;
-    const context = blk: {
-        const raw = obj.get("context") orelse break :blk "";
-        if (raw != .string) return null;
-        break :blk core.trimmed(raw.string);
-    };
-    const client = blk: {
-        const raw = obj.get("client") orelse break :blk "";
-        if (raw != .string) return null;
-        break :blk core.trimmed(raw.string);
-    };
-    if (context.len > 0) {
-        for (declared) |s| if (std.mem.eql(u8, s.id, context)) return s.id;
-    }
-    if (client.len > 0) {
-        for (declared) |s| {
-            if (std.mem.startsWith(u8, s.id, "client:") and std.mem.eql(u8, s.id[7..], client)) return s.id;
-        }
-    }
-    if (context.len == 0 and client.len == 0) {
-        for (declared) |s| if (std.mem.eql(u8, s.id, "personal")) return s.id;
-    }
-    return null;
-}
-
-fn covers(owned: []const []const u8, id: []const u8) bool {
-    for (owned) |sc| if (std.mem.eql(u8, sc, id)) return true;
-    return false;
-}
-
-fn narrowToProfile(owned: []const []const u8, want: []const []const u8) ![]const []const u8 {
-    for (want) |sc| {
-        if (!covers(owned, sc)) {
-            return errors.fail(.scope_denied, "scope {s} is not covered by the planning profile", .{sc});
-        }
-    }
-    return want;
-}
-
-fn defaultView(a: std.mem.Allocator, owned: []const []const u8, declared: []const domain.Scope) ![]const []const u8 {
-    var out = std.ArrayList([]const u8).empty;
-    for (owned) |id| {
-        var kind: []const u8 = "";
-        for (declared) |s| if (std.mem.eql(u8, s.id, id)) {
-            kind = s.kind;
-        };
-        if (isClientOrWork(id, kind)) continue;
-        try out.append(a, id);
-    }
-    if (out.items.len == 0) return owned;
-    return out.items;
-}
-
-fn isClientOrWork(id: []const u8, kind: []const u8) bool {
-    return std.mem.eql(u8, kind, "client") or std.mem.eql(u8, kind, "work") or
-        std.mem.startsWith(u8, id, "client:") or std.mem.eql(u8, id, "work");
-}
-
 /// Opens the database and resolves the implicit planning profile binding.
 fn bound(c: *Cli, explicit: []const []const u8) !struct { st: Store, b: domain.Binding } {
     var st = try openStore(c);
     errdefer st.close();
-    const owned = core.profileScopes(&st, c.arena, "personal") catch |e| {
+    const owned = core.profileScopes(&st, c.arena, c.profile()) catch |e| {
         if (e == error.Ztd and errors.getFamily() == .not_found) {
-            return errors.fail(.not_found, "planning profile personal not found: run `ztd init` first", .{});
+            return errors.fail(.not_found, "planning profile {s} not found: run `ztd init` first", .{c.profile()});
         }
         return e;
     };
     const declared = try core.listScopes(&st, c.arena);
-    const ids = try resolveScopes(c, owned, declared, explicit);
-    return .{ .st = st, .b = .{ .profile = "personal", .actor = c.actor, .scopes = ids } };
+    const hint = if (c.workspace == null and explicit.len == 0 and c.ztd_scopes == null) binding.readHint(c.arena, c.io) else null;
+    const ids = try binding.resolve(c.arena, c.ztd_scopes, hint, owned, declared, explicit);
+    if (ids.len == 0) return errors.fail(.scope_denied, "no default scope; select an explicit --scope", .{});
+    return .{ .st = st, .b = .{ .profile = c.profile(), .actor = c.actor, .scopes = ids } };
 }
 
 // Storage for the single-scope binding; a stack literal dangles in release builds.
@@ -672,6 +602,7 @@ fn cmdProcess(c: *Cli, args: []const []const u8) !void {
         .{ .name = "expected", .value = true },
         .{ .name = "outcome", .value = true },
         .{ .name = "project", .value = true },
+        .{ .name = "external-ref", .value = true },
         .{ .name = "area", .value = true },
         .{ .name = "context", .value = true },
         .{ .name = "waiting-on", .value = true },
@@ -698,6 +629,11 @@ fn cmdProcess(c: *Cli, args: []const []const u8) !void {
     };
     if (parsed.multi.get("title")) |titles| outcome.titles = titles.items;
     if (parsed.get("project", "").len > 0) outcome.project_id = parsed.get("project", "");
+    if (parsed.has("external-ref")) {
+        const ref = std.json.parseFromSlice(domain.ExternalRef, c.arena, parsed.get("external-ref", ""), .{}) catch
+            return errors.invalid("external-ref must be an object with valid provider, id and HTTPS url", .{});
+        outcome.external_ref = ref.value;
+    }
     if (parsed.get("area", "").len > 0) outcome.area_id = parsed.get("area", "");
     if (parsed.get("context", "").len > 0) outcome.context_id = parsed.get("context", "");
     if (parsed.get("review-after", "").len > 0) {
@@ -1471,8 +1407,13 @@ fn cmdCheck(c: *Cli, args: []const []const u8) !void {
     const specs = [_]Spec{ .{ .name = "scope", .value = true }, .{ .name = "bindings", .value = false } };
     const p = try parseFlags(c.arena, args, &specs);
     if (p.positional.len != 0) return errors.invalid("usage: check [--scope S] [--bindings]", .{});
-    if (p.has("bindings")) return checkBindings(c);
     const scope = p.get("scope", "");
+    if (p.has("bindings")) {
+        if (c.workspace == null) return checkBindings(c);
+        var opened = try bound(c, oneScope(scope));
+        defer opened.st.close();
+        return succeedData(c, "check", "{\"ok\":true}");
+    }
     var aw = Io.Writer.Allocating.init(c.arena);
     var o = try jsonw.Obj.init(&aw.writer);
     if (scope.len > 0) {
@@ -1541,7 +1482,7 @@ fn checkBindings(c: *Cli) !void {
         return errors.invalid("no scope matches .ztd.json (context \"{s}\", client \"{s}\")", .{ context_val, client_val });
     if (!have_store) return errors.fail(.not_found, "project {s} not found", .{project_val});
     const project = try core.getProject(&st_val, c.arena, .{
-        .profile = "personal",
+        .profile = c.profile(),
         .actor = c.actor,
         .scopes = oneScope(scope_id),
     }, project_val);
@@ -1576,7 +1517,8 @@ fn hintField(hint: std.json.ObjectMap, name: []const u8, required: bool) ![]cons
 pub const usage =
     \\ztd — personal ZTD system
     \\
-    \\usage: ztd [--json] [--db PATH] [--actor ID] <command> [flags]
+    \\usage: ztd [--json] [--workspace | --db PATH] [--actor ID] <command> [flags]
+    \\  --workspace   use the current directory's .ztd/config.json profile
     \\
     \\commands:
     \\  init        declare scopes and the planning profile
@@ -2283,10 +2225,12 @@ fn sourceApply(c: *Cli, args: []const []const u8) !void {
     const specs = [_]Spec{.{ .name = "file", .value = true }};
     const p = try parseFlags(c.arena, args, &specs);
     const path = blk: {
+        if (c.workspace != null and p.has("file")) return errors.invalid("--workspace uses the profile's sources.json", .{});
         if (p.has("file")) break :blk p.get("file", "");
         if (c.sources_path) |v| break :blk v;
         break :blk try std.fmt.allocPrint(c.arena, "{s}/.ztd/sources.json", .{c.home orelse ""});
     };
+    if (c.workspace != null) _ = try config.exists(c.io, path);
     const raw = Io.Dir.cwd().readFileAlloc(c.io, path, c.arena, .limited(1 << 20)) catch |e|
         return errors.fail(.io_error, "read source configuration: {s}", .{@errorName(e)});
     const parsed = std.json.parseFromSlice(std.json.Value, c.arena, raw, .{}) catch
@@ -2362,13 +2306,33 @@ fn pathEnvelope(c: *Cli, command: []const u8, path: []const u8) !void {
     try succeedData(c, command, aw.written());
 }
 
-fn cmdExport(c: *Cli, args: []const []const u8) !void {
+fn cmdBackup(c: *Cli, command: []const u8, args: []const []const u8) !void {
     const specs = [_]Spec{.{ .name = "out", .value = true }};
     const p = try parseFlags(c.arena, args, &specs);
-    const out = p.get("out", "");
-    if (out.len == 0) return errors.invalid("--out is required", .{});
+    if (p.positional.len != 0) return errors.invalid("unexpected argument to {s}", .{command});
+    var out = p.get("out", "");
+    if (c.workspace == null and out.len == 0) return errors.invalid("--out is required", .{});
+    if (c.workspace != null and p.has("out")) return errors.invalid("--workspace writes to the profile's backups directory; omit --out", .{});
+
     var st = try openStore(c);
     defer st.close();
+    const snapshot = std.mem.eql(u8, command, "snapshot");
+    if (c.workspace != null) {
+        const dir = try std.fs.path.join(c.arena, &.{ parentOf(c.db), "backups" });
+        try config.ensureDirectory(c.io, dir, true);
+        const name = try std.fmt.allocPrint(c.arena, "ztd-{d}.{s}", .{ Io.Timestamp.now(c.io, .real).nanoseconds, if (snapshot) "db" else "json" });
+        out = try std.fs.path.join(c.arena, &.{ dir, name });
+    }
+    if (snapshot) {
+        _ = try core.snapshot(&st, c.arena, c.io, out);
+    } else {
+        try checkExportDestination(c, out);
+        try core.exportTo(&st, c.arena, c.io, out);
+    }
+    try pathEnvelope(c, command, out);
+}
+
+fn checkExportDestination(c: *Cli, out: []const u8) !void {
     const db_path = Io.Dir.cwd().realPathFileAlloc(c.io, c.db, c.arena) catch |e|
         return errors.fail(.io_error, "resolve database: {s}", .{@errorName(e)});
     for ([_][]const u8{ "-wal", "-shm", "-journal" }) |suffix| {
@@ -2382,8 +2346,6 @@ fn cmdExport(c: *Cli, args: []const []const u8) !void {
         if (std.mem.eql(u8, base, db_path))
             return errors.fail(.destination_not_empty, "export destination is reserved for the database", .{});
     }
-    try core.exportTo(&st, c.arena, c.io, out);
-    try pathEnvelope(c, "export", out);
 }
 
 fn lessCount(_: void, x: core.TableCount, y: core.TableCount) bool {
@@ -2397,7 +2359,7 @@ fn cmdRestore(c: *Cli, args: []const []const u8) !void {
     if (from.len == 0) return errors.invalid("--from is required", .{});
     var st = try openStore(c);
     defer st.close();
-    const counts = try core.restoreFrom(&st, c.arena, c.io, from);
+    const counts = try core.restoreFrom(&st, c.arena, c.io, from, c.workspace);
     const sorted = try c.arena.dupe(core.TableCount, counts);
     std.mem.sort(core.TableCount, sorted, {}, lessCount);
     var aw = Io.Writer.Allocating.init(c.arena);
@@ -2407,17 +2369,6 @@ fn cmdRestore(c: *Cli, args: []const []const u8) !void {
     try tables.end();
     try o.end();
     try succeedData(c, "restore", aw.written());
-}
-
-fn cmdSnapshot(c: *Cli, args: []const []const u8) !void {
-    const specs = [_]Spec{.{ .name = "out", .value = true }};
-    const p = try parseFlags(c.arena, args, &specs);
-    const out = p.get("out", "");
-    if (out.len == 0) return errors.invalid("--out is required", .{});
-    var st = try openStore(c);
-    defer st.close();
-    _ = try core.snapshot(&st, c.arena, c.io, out);
-    try pathEnvelope(c, "snapshot", out);
 }
 
 fn cmdRecover(c: *Cli, args: []const []const u8) !void {
@@ -2489,7 +2440,7 @@ fn cmdMcp(c: *Cli, args: []const []const u8) !void {
     if (p.positional.len != 0) return errors.invalid("usage: mcp [--scope S] [--allow-delete-source]", .{});
     var r = try bound(c, oneScope(p.get("scope", "")));
     defer r.st.close();
-    try mcp.serve(c.arena, c.io, c.out, &r.st, r.b, p.has("allow-delete-source"));
+    try mcp.serve(c.arena, c.io, c.out, &r.st, r.b, p.has("allow-delete-source"), c.workspace);
     try c.out.flush();
 }
 

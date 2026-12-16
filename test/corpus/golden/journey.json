@@ -1591,6 +1591,7 @@
         "created_at": "<ts>",
         "custom_fields": "{\"energy\":\"low\"}",
         "due_at": "<null>",
+        "external_ref": "<null>",
         "id": "<tid>",
         "lifecycle": "next",
         "origin_capture_id": "<cid>",
