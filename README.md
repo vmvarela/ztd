@@ -258,9 +258,9 @@ See the [source map](docs/architecture.md#source-map) for other entry points.
 
 For local development, `zig build` defaults to Debug and native codegen
 where Zig supports it. The existing `zig build --release=fast` build and
-all other optimized modes explicitly use LLVM. On supported Linux x86-64
-setups, try `zig build -Doptimize=Debug -fincremental --watch`; use an ordinary
-Debug build on platforms without incremental support (including macOS/ARM64).
+all other optimized modes explicitly use LLVM. Use ordinary Debug builds:
+on Zig 0.17.0, native incremental watch can recompile successfully while
+leaving `zig-out/bin/ztd` stale.
 
 ```sh
 zig fmt --check src test build.zig install_assets.zig
