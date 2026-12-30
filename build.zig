@@ -3,6 +3,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const use_llvm: ?bool = if (optimize == .debug) null else true;
 
     // One translated header for SQLite and the libc calls Zig std lacks.
     const translate = b.addTranslateC(.{
@@ -14,6 +15,7 @@ pub fn build(b: *std.Build) void {
     const c = translate.createModule();
 
     const exe = b.addExecutable(.{
+        .use_llvm = use_llvm,
         .name = "ztd",
         .root_module = productModule(b, target, optimize, b.path("src/main.zig"), c),
     });
@@ -27,6 +29,7 @@ pub fn build(b: *std.Build) void {
 
     // src/tests.zig imports every module so its tests are compiled and run.
     const tests = b.addTest(.{
+        .use_llvm = use_llvm,
         .root_module = productModule(b, target, optimize, b.path("src/tests.zig"), c),
     });
     const test_step = b.step("test", "Run unit tests");
@@ -52,6 +55,7 @@ fn harnessStep(
     c: ?*std.Build.Module,
 ) *std.Build.Step {
     const runner = b.addExecutable(.{
+        .use_llvm = if (optimize == .debug) null else true,
         .name = name,
         .root_module = if (c) |sqlite| productModule(b, target, optimize, b.path(root), sqlite) else b.createModule(.{
             .root_source_file = b.path(root),
